@@ -1,0 +1,19 @@
+{
+  "name": "Sistem Kesiswaan SMADA",
+  "short_name": "Kesiswaan SMADA",
+  "description": "Sistem Informasi Kesiswaan, Poin Pelanggaran & Absensi RFID/QR SMA Negeri 2 Pare",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0b1120",
+  "theme_color": "#0f172a",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "/icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

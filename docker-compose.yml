@@ -1,0 +1,9 @@
+services:
+  kesiswaan-smada:
+    build: .
+    container_name: kesiswaan-smada
+    restart: unless-stopped
+    ports:
+      - "${PORT:-3000}:3000"
+    env_file:
+      - .env.local
