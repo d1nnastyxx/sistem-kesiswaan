@@ -4,6 +4,12 @@
   "installCommand": "npm install && npm --prefix frontend install",
   "buildCommand": "npm run build:frontend",
   "outputDirectory": "dist/client",
+  "functions": {
+    "api/*.ts": {
+      "maxDuration": 30,
+      "excludeFiles": "{data/**,frontend/**,tests/**,drizzle/sqlite/**}"
+    }
+  },
   "redirects": [
     { "source": "/admin.html", "destination": "/admin", "permanent": false },
     { "source": "/portal.html", "destination": "/portal", "permanent": false },

@@ -6,16 +6,12 @@ import type { ApiHandler, ApiRequest, ApiResponse } from './types/index.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-// Mendukung eksekusi baik dari `node dist/server.js` (produksi/VPS/Termux)
-// maupun `tsx server.ts` (development), dari working directory mana pun.
 const IS_DIST = path.basename(__dirname) === 'dist';
 const ROOT_DIR = IS_DIST ? path.resolve(__dirname, '..') : __dirname;
 const CLIENT_DIR = path.join(ROOT_DIR, 'dist', 'client');
 const API_DIR = path.join(__dirname, 'api');
 const API_EXT = __filename.endsWith('.ts') ? '.ts' : '.js';
 
-// Muat .env.local dan .env jika ada (untuk VPS / lokal / Termux tanpa Vercel CLI).
-// Variabel yang sudah disetel di environment sistem (Docker/systemd/CI) tidak akan ditimpa.
 function loadEnvFile(): void {
   const candidates = [
     path.join(ROOT_DIR, '.env.local'),
@@ -67,7 +63,6 @@ const LEGACY_HTML_ROUTES = new Set([
   '/register.html'
 ]);
 
-// Header keamanan standar (disamakan dengan vercel.json)
 export const SECURITY_HEADERS: Readonly<Record<string, string>> = {
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
@@ -75,8 +70,44 @@ export const SECURITY_HEADERS: Readonly<Record<string, string>> = {
   'Permissions-Policy': 'camera=(self), microphone=(), geolocation=()'
 };
 
+function parseCorsOrigins(raw: string | undefined): Set<string> {
+  const out = new Set<string>();
+  for (const part of String(raw ?? '').split(',')) {
+    const trimmed = part.trim().replace(/\/+$/, '');
+    if (!trimmed || trimmed === '*') continue;
+    try {
+      const u = new URL(trimmed);
+      if (u.protocol === 'https:' || u.protocol === 'http:') {
+        out.add(u.origin);
+      }
+    } catch {
+      // Abaikan origin tidak valid
+    }
+  }
+  return out;
+}
+
+const ALLOWED_CORS_ORIGINS = parseCorsOrigins(process.env.CORS_ORIGINS);
+
+function applyCorsHeaders(req: IncomingMessage, res: ServerResponse): boolean {
+  const originHeader = req.headers.origin;
+  const origin = Array.isArray(originHeader) ? originHeader[0] : originHeader;
+  if (!origin) return false;
+  res.setHeader('Vary', 'Origin');
+  if (!ALLOWED_CORS_ORIGINS.has(origin)) return false;
+  res.setHeader('Access-Control-Allow-Origin', origin);
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS');
+  res.setHeader(
+    'Access-Control-Allow-Headers',
+    'Content-Type, x-auth-token, x-confirm-password, x-device-key'
+  );
+  res.setHeader('Access-Control-Max-Age', '600');
+  return true;
+}
+
 const PORT = Number(process.env.PORT ?? 3000);
 const MAX_BODY_BYTES = Math.floor(Number(process.env.MAX_BODY_MB || 4.5) * 1024 * 1024);
+const handlerCache = new Map<string, ApiHandler | null>();
 
 interface PayloadError extends Error {
   code: 'PAYLOAD_TOO_LARGE';
@@ -94,25 +125,49 @@ function readBody(req: IncomingMessage): Promise<Buffer> {
     if (declared > MAX_BODY_BYTES) {
       const err = new Error('too large') as PayloadError;
       err.code = 'PAYLOAD_TOO_LARGE';
+      req.resume();
       reject(err);
       return;
     }
     const chunks: Buffer[] = [];
     let size = 0;
+    let failed = false;
     req.on('data', (c: Buffer) => {
+      if (failed) return;
       size += c.length;
       if (size > MAX_BODY_BYTES) {
+        failed = true;
+        chunks.length = 0;
         const err = new Error('too large') as PayloadError;
         err.code = 'PAYLOAD_TOO_LARGE';
         reject(err);
-        req.destroy();
         return;
       }
       chunks.push(c);
     });
-    req.on('end', () => resolve(Buffer.concat(chunks)));
-    req.on('error', reject);
+    req.on('end', () => {
+      if (!failed) resolve(Buffer.concat(chunks));
+    });
+    req.on('error', (err) => {
+      if (!failed) {
+        failed = true;
+        reject(err);
+      }
+    });
   });
+}
+
+async function resolveApiHandler(modName: string): Promise<ApiHandler | null> {
+  if (handlerCache.has(modName)) return handlerCache.get(modName) ?? null;
+  const filePath = path.join(API_DIR, `${modName}${API_EXT}`);
+  if (!fs.existsSync(filePath)) {
+    handlerCache.set(modName, null);
+    return null;
+  }
+  const mod = (await import(pathToFileURL(filePath).href)) as { default?: ApiHandler };
+  const fn = typeof mod.default === 'function' ? mod.default : null;
+  handlerCache.set(modName, fn);
+  return fn;
 }
 
 function createApiResponseAdapter(res: ServerResponse): ApiResponse {
@@ -164,9 +219,27 @@ const server = http.createServer(async (req: IncomingMessage, res: ServerRespons
   // 1. Routing API (/api/*)
   if (pathname.startsWith('/api/')) {
     res.setHeader('Cache-Control', 'no-store');
+    const corsAllowed = applyCorsHeaders(req, res);
+    if (req.method === 'OPTIONS') {
+      res.statusCode = corsAllowed ? 204 : 403;
+      res.end();
+      return;
+    }
     const modName = pathname.replace('/api/', '').replace(/[^a-zA-Z0-9_-]/g, '');
-    const filePath = path.join(API_DIR, `${modName}${API_EXT}`);
-    if (!modName || modName.startsWith('_') || !fs.existsSync(filePath)) {
+    if (!modName || modName.startsWith('_')) {
+      sendJson(res, 404, { ok: false, code: 'NOT_FOUND', error: 'Endpoint not found' });
+      return;
+    }
+
+    let handlerFn: ApiHandler | null;
+    try {
+      handlerFn = await resolveApiHandler(modName);
+    } catch (err: unknown) {
+      console.error('[HANDLER LOAD ERROR]', err);
+      sendJson(res, 500, { ok: false, code: 'INTERNAL_ERROR', error: 'Handler tidak dapat dimuat.' });
+      return;
+    }
+    if (!handlerFn) {
       sendJson(res, 404, { ok: false, code: 'NOT_FOUND', error: 'Endpoint not found' });
       return;
     }
@@ -209,12 +282,7 @@ const server = http.createServer(async (req: IncomingMessage, res: ServerRespons
     const apiRes = createApiResponseAdapter(res);
 
     try {
-      const mod = (await import(pathToFileURL(filePath).href)) as { default?: ApiHandler };
-      if (typeof mod.default !== 'function') {
-        sendJson(res, 500, { ok: false, code: 'INTERNAL_ERROR', error: 'Handler tidak valid.' });
-        return;
-      }
-      await mod.default(apiReq, apiRes);
+      await handlerFn(apiReq, apiRes);
       return;
     } catch (err: unknown) {
       console.error('[SERVER ERROR]', err);
@@ -243,7 +311,6 @@ const server = http.createServer(async (req: IncomingMessage, res: ServerRespons
     return;
   }
 
-  // Tolak segala upaya path traversal secara eksplisit (tidak pernah jatuh ke SPA fallback)
   if (
     decodedPath.includes('\0') ||
     decodedPath.includes('\\') ||
@@ -268,7 +335,17 @@ const server = http.createServer(async (req: IncomingMessage, res: ServerRespons
       res.end();
       return;
     }
-    fs.createReadStream(fileToServe).pipe(res);
+    const stream = fs.createReadStream(fileToServe);
+    stream.on('error', (err) => {
+      console.error('[STATIC STREAM ERROR]', err);
+      if (!res.headersSent) {
+        res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Internal Server Error');
+      } else {
+        res.destroy();
+      }
+    });
+    stream.pipe(res);
   };
 
   if (
@@ -287,7 +364,6 @@ const server = http.createServer(async (req: IncomingMessage, res: ServerRespons
     return;
   }
 
-  // SPA fallback hanya untuk route tanpa ekstensi atau route legacy *.html yang dikenal
   const hasExtension = path.extname(decodedPath) !== '';
   if (!hasExtension || LEGACY_HTML_ROUTES.has(decodedPath)) {
     const spaIndex = path.join(CLIENT_DIR, 'index.html');
@@ -301,6 +377,11 @@ const server = http.createServer(async (req: IncomingMessage, res: ServerRespons
   res.end('Not Found');
 });
 
+// Timeout proteksi koneksi & slowloris
+server.headersTimeout = 15_000;
+server.requestTimeout = 30_000;
+server.keepAliveTimeout = 5_000;
+
 server.listen(PORT, () => {
   const addr = server.address();
   const actualPort = addr && typeof addr === 'object' ? addr.port : PORT;
@@ -308,7 +389,30 @@ server.listen(PORT, () => {
 });
 
 const shutdown = (): void => {
-  server.close(() => process.exit(0));
+  server.close(async () => {
+    try {
+      const dbMod = await import(pathToFileURL(path.join(API_DIR, `_db${API_EXT}`)).href) as {
+        closeDataStore?: () => Promise<void>;
+      };
+      await dbMod.closeDataStore?.();
+    } catch {
+      // Abaikan jika db belum diinisialisasi
+    }
+    try {
+      const cachePath = path.join(API_DIR, '_cache', `index${API_EXT}`);
+      if (fs.existsSync(cachePath)) {
+        const cacheMod = await import(pathToFileURL(cachePath).href) as {
+          closeCacheStore?: () => Promise<void>;
+        };
+        await cacheMod.closeCacheStore?.();
+      }
+    } catch {
+      // Abaikan
+    }
+    process.exit(0);
+  });
+  server.closeIdleConnections?.();
+  setTimeout(() => process.exit(0), 10_000).unref();
 };
 process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);

@@ -1,22 +1,25 @@
 import {
-  db, getWibNow, genId, isDevice, requireRole, getConfig, MAX_POINTS, runIdempotent,
+  dataStore, getWibNow, genId, isDevice, requireRole, getConfig, MAX_POINTS, runIdempotent,
   sendError, handleError, methodNotAllowed, getBody, cleanStr, BODY_LIMITS, queryStr
 } from './_core.js';
+import {
+  isValidCalendarDate,
+  monotonicNowMs,
+  resolveAcademicYear,
+  wibFullToMs
+} from './_db.js';
+import { CACHE_KEYS, CACHE_TTL, getCacheStore } from './_cache/index.js';
 import type {
   ApiRequest,
   ApiResponse,
-  AttendanceRecapRow,
   AttendanceRecord,
   AttendanceStatus,
   IdempotentResult,
-  Member,
   PendingUidCapture,
   RegModeState,
-  RfidMapping,
-  TapResponse,
-  UnknownUidLog,
-  ViolationRecord
+  TapResponse
 } from '../types/index.js';
+import type { MemberSummary } from '../types/database.js';
 
 const MANUAL_STATUSES: readonly AttendanceStatus[] = ['HADIR', 'TERLAMBAT', 'SAKIT', 'IZIN', 'ALFA'];
 
@@ -38,122 +41,149 @@ function ok(payload: TapResponse, cache = true): IdempotentResult<TapResponse> {
   return { status: 200, body: payload, cache };
 }
 
+async function resolveMemberForTap(uid: string, nisnInput: string): Promise<MemberSummary | null> {
+  const cache = getCacheStore();
+
+  if (nisnInput && /^\d{1,18}$/.test(nisnInput)) {
+    const m = await dataStore.members.getByNisn(nisnInput);
+    if (m) {
+      return {
+        nisn: m.nisn,
+        name: m.name,
+        kelas: m.kelas,
+        type: m.type,
+        uid: m.uid,
+        points: m.points
+      };
+    }
+  }
+
+  if (uid) {
+    const cached = await cache.get<MemberSummary>(CACHE_KEYS.rfidUid(uid));
+    if (cached && cached.nisn) return cached;
+
+    const summary = await dataStore.members.findSummaryByUid(uid);
+    if (summary) {
+      await cache.set(CACHE_KEYS.rfidUid(uid), summary, CACHE_TTL.RFID_UID);
+      return summary;
+    }
+  }
+
+  return null;
+}
+
 // Logika inti tap kartu / QR. Kontrak respons ESP32 (OK / DUP / UNKNOWN / REG_CAPTURE) DIBEKUKAN.
 async function processTap(body: Record<string, unknown>): Promise<IdempotentResult<TapResponse>> {
   const uid = cleanStr(body.uid, 32).toUpperCase();
   const deviceId = cleanStr(body.deviceId || 'ESP32', 32).toUpperCase() || 'ESP32';
 
-  // Cek apakah Admin sedang mengaktifkan Mode Scan Daftar Kartu
   if (uid) {
-    const regMode = await db.get<RegModeState>('reg_mode');
+    const regMode = await dataStore.appConfig.get<RegModeState>('reg_mode');
     if (regMode && regMode.active) {
       const pendingCapture: PendingUidCapture = { uid, deviceId, time: getWibNow().full };
-      await Promise.all([
-        db.set<PendingUidCapture>('pending_uid', pendingCapture, 120),
-        db.del('reg_mode')
-      ]);
+      await dataStore.transaction(async (tx) => {
+        await tx.appConfig.set<PendingUidCapture>(
+          'pending_uid',
+          pendingCapture,
+          Date.now() + 120_000
+        );
+        await tx.appConfig.delete('reg_mode');
+      });
       return ok({ status: 'REG_CAPTURE', uid });
     }
   }
 
-  let nisn = cleanStr(body.nisn, 18);
-  let member: Member | null = null;
-  if (!nisn && uid) {
-    const mapped = await db.getItem<RfidMapping | string | number>('rfid_map', uid);
-    if (mapped && typeof mapped === 'object') {
-      nisn = String(mapped.nisn || '');
-    } else if (mapped !== null && mapped !== undefined) {
-      nisn = String(mapped);
-    }
-  }
-  if (nisn) member = await db.getItem<Member>('members', nisn);
+  const nisnInput = cleanStr(body.nisn, 18);
+  const member = await resolveMemberForTap(uid, nisnInput);
 
-  // Fallback & auto-heal jika rfid_map lama kehilangan angka 0 di depan
-  if (!member && uid) {
-    const allMembers = await db.getAll<Member>('members');
-    const found = Object.values(allMembers).find(m => m.uid === uid);
-    if (found) {
-      member = found;
-      nisn = String(found.nisn);
-      await db.setItem<RfidMapping>('rfid_map', uid, { nisn });
-    }
-  }
   if (!member) {
     if (uid) {
-      const unknownEntry: UnknownUidLog = { uid, deviceId, time: getWibNow().full };
-      await db.pushLog<UnknownUidLog>('unknown_logs', unknownEntry, 200);
+      await dataStore.unknownUidLogs.create({
+        uid,
+        deviceId,
+        loggedAt: monotonicNowMs()
+      });
     }
     return ok({ status: 'UNKNOWN', uid }, false);
   }
 
+  const nisn = String(member.nisn);
   const now = getWibNow();
   const offlineTime = cleanStr(body.offlineTime, 19);
-  const isValidOffline = /^\d{4}-\d{2}-\d{2} ([01]\d|2[0-3]):[0-5]\d:[0-5]\d$/.test(offlineTime);
+  const offlineMatch = /^(\d{4}-\d{2}-\d{2}) ([01]\d|2[0-3]):[0-5]\d:[0-5]\d$/.exec(offlineTime);
+  const isValidOffline = Boolean(offlineMatch && isValidCalendarDate(offlineMatch[1]));
   const date = isValidOffline ? offlineTime.substring(0, 10) : now.date;
   const time = isValidOffline ? offlineTime.substring(11, 19) : now.time;
   const hhmm = time.substring(0, 5);
+  const academicYear = resolveAcademicYear({ date });
 
   const config = await getConfig();
-  const existing = await db.getItem<AttendanceRecord>(`att:${date}`, nisn);
 
-  if (!existing) {
-    const lateMinutes = Math.max(0, diffMinutes(hhmm, config.lateLimit));
-    const isLate = lateMinutes > 0;
-    const record: AttendanceRecord = {
-      date,
-      nisn,
-      name: member.name,
-      kelas: member.kelas || '',
-      status: isLate ? 'TERLAMBAT' : 'HADIR',
-      checkIn: time,
-      checkOut: '',
-      lateMinutes,
-      method: uid ? 'RFID' : 'QR',
-      notes: isLate ? `Terlambat ${lateMinutes} menit` : ''
-    };
+  return dataStore.transaction(async (tx): Promise<IdempotentResult<TapResponse>> => {
+    let existing = await tx.attendance.getByDateAndNisn(date, nisn);
 
-    const tasks: Array<Promise<unknown>> = [
-      db.setItem<AttendanceRecord>(`att:${date}`, nisn, record),
-      db.pushLog<AttendanceRecord>(`att_user:${nisn}`, record, 90)
-    ];
-
-    if (isLate && config.latePoints > 0) {
-      const nextPoints = Math.min(MAX_POINTS, Number(member.points || 0) + config.latePoints);
-      const autoViol: ViolationRecord = {
-        id: genId(8),
-        type: 'violation',
+    if (!existing) {
+      const lateMinutes = Math.max(0, diffMinutes(hhmm, config.lateLimit));
+      const isLate = lateMinutes > 0;
+      const inserted = await tx.attendance.insertFirstTapIfAbsent({
+        date,
         nisn,
+        academicYear,
         name: member.name,
         kelas: member.kelas || '',
-        ruleTitle: `Datang terlambat (${lateMinutes} menit)`,
-        points: config.latePoints,
-        notes: `Otomatis dari absensi ${date} ${time}`,
-        status: 'approved',
-        submittedBy: 'Sistem Absensi',
-        reviewedBy: 'Sistem Otomatis',
-        createdAt: `${date} ${time}`
-      };
-      tasks.push(
-        db.setItem<Member>('members', nisn, { ...member, points: nextPoints }),
-        db.pushLog<ViolationRecord>('violations', autoViol, 1000)
-      );
+        status: isLate ? 'TERLAMBAT' : 'HADIR',
+        checkIn: time,
+        checkOut: '',
+        lateMinutes,
+        method: uid ? 'RFID' : 'QR',
+        notes: isLate ? `Terlambat ${lateMinutes} menit` : '',
+        updatedAt: monotonicNowMs()
+      });
+
+      if (inserted) {
+        if (isLate && config.latePoints > 0) {
+          await tx.members.adjustPointsAtomically(nisn, config.latePoints, MAX_POINTS);
+          await tx.violations.create({
+            id: genId(8),
+            type: 'violation',
+            nisn,
+            academicYear,
+            name: member.name,
+            kelas: member.kelas || '',
+            ruleTitle: `Datang terlambat (${lateMinutes} menit)`,
+            points: config.latePoints,
+            notes: `Otomatis dari absensi ${date} ${time}`,
+            status: 'approved',
+            submittedBy: 'Sistem Absensi',
+            reviewedBy: 'Sistem Otomatis',
+            createdAt: wibFullToMs(`${date} ${time}`, monotonicNowMs())
+          });
+        }
+        return ok({ status: 'OK', type: 'IN', name: member.name, time, late: isLate, lateMinutes });
+      }
+
+      // Concurrent first tap baru saja menyisipkan record -> baca ulang untuk evaluasi DUP/OUT
+      existing = await tx.attendance.getByDateAndNisn(date, nisn);
+      if (!existing) {
+        return ok({ status: 'DUP', name: member.name, message: 'Tap duplikat diabaikan' });
+      }
     }
 
-    await Promise.all(tasks);
-    return ok({ status: 'OK', type: 'IN', name: member.name, time, late: isLate, lateMinutes });
-  }
-
-  if (existing.checkOut) {
-    return ok({ status: 'DUP', name: member.name, message: 'Sudah absen masuk & pulang' });
-  }
-  if (Math.abs(diffMinutes(hhmm, String(existing.checkIn || '00:00').substring(0, 5))) < config.duplicateGapMin) {
-    return ok({ status: 'DUP', name: member.name, message: 'Tap duplikat diabaikan' });
-  }
-  if (diffMinutes(hhmm, config.checkoutStart) >= 0) {
-    await db.setItem<AttendanceRecord>(`att:${date}`, nisn, { ...existing, checkOut: time });
-    return ok({ status: 'OK', type: 'OUT', name: member.name, time });
-  }
-  return ok({ status: 'DUP', name: member.name, message: `Belum jam pulang (${config.checkoutStart})` }, false);
+    if (existing.checkOut) {
+      return ok({ status: 'DUP', name: member.name, message: 'Sudah absen masuk & pulang' });
+    }
+    if (Math.abs(diffMinutes(hhmm, String(existing.checkIn || '00:00').substring(0, 5))) < config.duplicateGapMin) {
+      return ok({ status: 'DUP', name: member.name, message: 'Tap duplikat diabaikan' });
+    }
+    if (diffMinutes(hhmm, config.checkoutStart) >= 0) {
+      const checkedOut = await tx.attendance.checkOut(date, nisn, time);
+      if (!checkedOut) {
+        return ok({ status: 'DUP', name: member.name, message: 'Sudah absen masuk & pulang' });
+      }
+      return ok({ status: 'OK', type: 'OUT', name: member.name, time });
+    }
+    return ok({ status: 'DUP', name: member.name, message: `Belum jam pulang (${config.checkoutStart})` }, false);
+  });
 }
 
 export default async function handler(req: ApiRequest, res: ApiResponse): Promise<unknown> {
@@ -169,39 +199,17 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
 
       const now = getWibNow();
       const dateQuery = queryStr(req.query?.date);
-      const date = /^\d{4}-\d{2}-\d{2}$/.test(dateQuery) ? dateQuery : now.date;
+      const date = isValidCalendarDate(dateQuery) ? dateQuery : now.date;
       const filterKelas = cleanStr(queryStr(req.query?.kelas), 20).toUpperCase();
 
       if (sess.role === 'user') {
-        const history = await db.getLogs<AttendanceRecord>(`att_user:${sess.id}`, 60);
+        const history = await dataStore.attendance.getStudentHistory(sess.id, { limit: 60 });
         return res.status(200).json({ date, history });
       }
 
-      const [attObj, membersMap] = await Promise.all([
-        db.getAll<AttendanceRecord>(`att:${date}`),
-        db.getAll<Member>('members')
-      ]);
-      const members = Object.values(membersMap)
-        .filter(m => m.type !== 'guru')
-        .filter(m => !filterKelas || m.kelas === filterKelas)
-        .sort((a, b) => `${a.kelas}${a.name}`.localeCompare(`${b.kelas}${b.name}`));
-
-      const records: AttendanceRecapRow[] = members.map((m): AttendanceRecapRow => {
-        const rec = attObj[m.nisn] ?? null;
-        return {
-          nisn: String(m.nisn),
-          name: m.name,
-          kelas: m.kelas || '-',
-          status: rec?.status || 'BELUM_TAP',
-          checkIn: rec?.checkIn || '-',
-          checkOut: rec?.checkOut || '-',
-          lateMinutes: Number(rec?.lateMinutes || 0),
-          notes: rec?.notes || ''
-        };
-      });
+      const records = await dataStore.attendance.getDailyRecap(date, filterKelas || undefined);
 
       if (queryStr(req.query?.format) === 'csv') {
-        // Cegah CSV/Formula injection di Excel
         const cell = (v: unknown): string => {
           let s = String(v ?? '');
           if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
@@ -248,17 +256,18 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
       const notes = cleanStr(body.notes, 200);
       const now = getWibNow();
       const dateRaw = typeof body.date === 'string' ? body.date : '';
-      const date = /^\d{4}-\d{2}-\d{2}$/.test(dateRaw) ? dateRaw : now.date;
+      const date = isValidCalendarDate(dateRaw) ? dateRaw : now.date;
       if (!isManualStatus(statusRaw)) {
         return sendError(res, 400, 'VALIDATION_ERROR', 'Status tidak valid');
       }
 
-      const member = nisn ? await db.getItem<Member>('members', nisn) : null;
+      const member = /^\d{1,18}$/.test(nisn) ? await dataStore.members.getByNisn(nisn) : null;
       if (!member) return sendError(res, 404, 'NOT_FOUND', 'Siswa tidak ditemukan');
 
-      const record: AttendanceRecord = {
+      const record: AttendanceRecord = await dataStore.attendance.upsertTap({
         date,
         nisn,
+        academicYear: resolveAcademicYear({ date }),
         name: member.name,
         kelas: member.kelas || '',
         status: statusRaw,
@@ -266,12 +275,9 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         checkOut: '-',
         lateMinutes: 0,
         method: 'MANUAL',
-        notes: notes || `Diinput oleh ${sess.fullName}`
-      };
-      await Promise.all([
-        db.setItem<AttendanceRecord>(`att:${date}`, nisn, record),
-        db.pushLog<AttendanceRecord>(`att_user:${nisn}`, record, 90)
-      ]);
+        notes: notes || `Diinput oleh ${sess.fullName}`,
+        updatedAt: monotonicNowMs()
+      });
       return res.status(200).json({ ok: true, record });
     }
 

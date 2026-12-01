@@ -194,9 +194,9 @@ export function StaffManagementSection({ isRoot }: StaffManagementSectionProps) 
   }, [pendingAction]);
 
   return (
-    <div className="space-y-4">
-      <div className="grid gap-4 lg:grid-cols-12">
-        <Card className="lg:col-span-5">
+    <div className="min-w-0 space-y-4">
+      <div className="grid min-w-0 gap-4 lg:grid-cols-12">
+        <Card className="min-w-0 lg:col-span-5">
           <CardHeader>
             <div className="flex items-center gap-2">
               <UserPlus className="h-5 w-5 text-sky-600 dark:text-sky-400" />
@@ -270,7 +270,7 @@ export function StaffManagementSection({ isRoot }: StaffManagementSectionProps) 
                 <div className="font-semibold text-emerald-700 dark:text-emerald-300">
                   Kredensial Siap Salin
                 </div>
-                <div className="font-mono text-foreground">
+                <div className="break-all font-mono text-foreground">
                   Username: {lastCredentials.username}
                   <br />
                   Password: {lastCredentials.password}
@@ -289,7 +289,7 @@ export function StaffManagementSection({ isRoot }: StaffManagementSectionProps) 
           </CardContent>
         </Card>
 
-        <Card className="lg:col-span-7">
+        <Card className="min-w-0 lg:col-span-7">
           <CardHeader>
             <div className="flex items-center gap-2">
               <Shield className="h-5 w-5 text-sky-600 dark:text-sky-400" />
@@ -392,7 +392,7 @@ export function StaffManagementSection({ isRoot }: StaffManagementSectionProps) 
       </div>
 
       {/* Audit Log */}
-      <Card>
+      <Card className="min-w-0">
         <CardHeader>
           <div className="flex items-center gap-2">
             <ScrollText className="h-5 w-5 text-muted-foreground" />

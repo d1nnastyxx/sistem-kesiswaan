@@ -1,15 +1,13 @@
-import { call, resetDb, sessionFor, addMember, db, DEVICE_KEY } from './_helpers.js';
+import { call, resetDb, sessionFor, addMember, dataStore, DEVICE_KEY } from './_helpers.js';
 import { test, beforeEach, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import attendance from '../api/attendance.js';
 import type {
   AttendanceRecapRow,
   AttendanceRecord,
-  Member,
   TapDupResponse,
   TapOkInResponse,
-  TapOkOutResponse,
-  ViolationRecord
+  TapOkOutResponse
 } from '../types/index.js';
 
 beforeEach(resetDb);
@@ -22,9 +20,9 @@ describe('Logika absensi', () => {
     await addMember('0081234567', { uid: 'AA01' });
     const r = await tap<TapOkInResponse>('AA01', '2026-11-28 06:59:00');
     assert.deepEqual(r.body, { status: 'OK', type: 'IN', name: 'Siswa 0081234567', time: '06:59:00', late: false, lateMinutes: 0 });
-    const rec = await db.getItem<AttendanceRecord>('att:2026-11-28', '0081234567');
+    const rec = await dataStore.attendance.getByDateAndNisn('2026-11-28', '0081234567');
     assert.equal(rec?.status, 'HADIR');
-    assert.equal((await db.getItem<Member>('members', '0081234567'))?.points, 0);
+    assert.equal((await dataStore.members.getByNisn('0081234567'))?.points, 0);
   });
 
   test('tepat pada batas jam (07:00) masih dianggap tepat waktu', async () => {
@@ -39,20 +37,20 @@ describe('Logika absensi', () => {
     assert.equal(r.body.status, 'OK');
     assert.equal(r.body.late, true);
     assert.equal(r.body.lateMinutes, 25);
-    assert.equal((await db.getItem<Member>('members', '0081234567'))?.points, 15);
-    const [v] = await db.getLogs<ViolationRecord>('violations');
+    assert.equal((await dataStore.members.getByNisn('0081234567'))?.points, 15);
+    const [v] = await dataStore.violations.list();
     assert.equal(v?.points, 10);
     assert.equal(v?.status, 'approved');
     assert.equal(v?.nisn, '0081234567');
-    assert.equal((await db.getItem<AttendanceRecord>('att:2026-11-28', '0081234567'))?.status, 'TERLAMBAT');
+    assert.equal((await dataStore.attendance.getByDateAndNisn('2026-11-28', '0081234567'))?.status, 'TERLAMBAT');
   });
 
   test('latePoints mengikuti config', async () => {
-    await db.set('config', { latePoints: 0 });
+    await dataStore.appConfig.set('config', { latePoints: 0 });
     await addMember('0081234567', { uid: 'AA01' });
     await tap('AA01', '2026-11-28 07:30:00');
-    assert.equal((await db.getItem<Member>('members', '0081234567'))?.points, 0);
-    assert.equal((await db.getLogs('violations')).length, 0);
+    assert.equal((await dataStore.members.getByNisn('0081234567'))?.points, 0);
+    assert.equal((await dataStore.violations.list()).length, 0);
   });
 
   test('tap ulang < 5 menit -> DUP "Tap duplikat diabaikan"', async () => {
@@ -69,7 +67,7 @@ describe('Logika absensi', () => {
     const r = await tap<TapDupResponse>('AA01', '2026-11-28 13:59:00');
     assert.equal(r.body.status, 'DUP');
     assert.match(r.body.message, /Belum jam pulang \(14:00\)/);
-    assert.equal((await db.getItem<AttendanceRecord>('att:2026-11-28', '0081234567'))?.checkOut, '');
+    assert.equal((await dataStore.attendance.getByDateAndNisn('2026-11-28', '0081234567'))?.checkOut, '');
   });
 
   test('absen pulang >= jam pulang -> OK OUT, lalu tap berikutnya DUP', async () => {
@@ -77,7 +75,7 @@ describe('Logika absensi', () => {
     await tap('AA01', '2026-11-28 06:50:00');
     const out = await tap<TapOkOutResponse>('AA01', '2026-11-28 14:00:00');
     assert.deepEqual(out.body, { status: 'OK', type: 'OUT', name: 'Siswa 0081234567', time: '14:00:00' });
-    assert.equal((await db.getItem<AttendanceRecord>('att:2026-11-28', '0081234567'))?.checkOut, '14:00:00');
+    assert.equal((await dataStore.attendance.getByDateAndNisn('2026-11-28', '0081234567'))?.checkOut, '14:00:00');
     const again = await tap<TapDupResponse>('AA01', '2026-11-28 15:00:00');
     assert.equal(again.body.status, 'DUP');
     assert.match(again.body.message, /masuk & pulang/);
@@ -133,6 +131,6 @@ describe('Logika absensi', () => {
       body: { action: 'tap', nisn: '0081234567', offlineTime: '2026-11-29 06:45:00' }
     });
     assert.equal(qr.body.status, 'OK');
-    assert.equal((await db.getItem<AttendanceRecord>('att:2026-11-29', '0081234567'))?.method, 'QR');
+    assert.equal((await dataStore.attendance.getByDateAndNisn('2026-11-29', '0081234567'))?.method, 'QR');
   });
 });

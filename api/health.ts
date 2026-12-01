@@ -1,13 +1,8 @@
-import { db, APP_VERSION, handleError, methodNotAllowed } from './_core.js';
-import type { ApiRequest, ApiResponse, DeviceInfo, HealthResponse, HealthStatus } from '../types/index.js';
+import { dataStore, APP_VERSION, handleError, methodNotAllowed } from './_core.js';
+import type { ApiRequest, ApiResponse, HealthResponse, HealthStatus } from '../types/index.js';
 
 const ACTIVE_WINDOW_MS = 10 * 60 * 1000; // alat dianggap aktif jika sync < 10 menit terakhir
 const SLOW_DB_MS = 1500;
-
-function wibToMs(str: unknown): number {
-  const m = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})$/.exec(String(str || ''));
-  return m ? Date.parse(`${m[1]}T${m[2]}+07:00`) : NaN;
-}
 
 // GET /api/health — publik, tanpa membocorkan kredensial / konfigurasi.
 export default async function handler(req: ApiRequest, res: ApiResponse): Promise<unknown> {
@@ -20,12 +15,12 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
     let activeDevices = 0;
     try {
       const t0 = performance.now();
-      await db.ping();
+      await dataStore.ping();
       dbLatencyMs = Math.round(performance.now() - t0);
-      const devices = await db.getAll<DeviceInfo>('devices');
+      const devices = await dataStore.devices.list();
       const now = Date.now();
-      activeDevices = Object.values(devices).filter(
-        d => now - wibToMs(d.lastSeen) <= ACTIVE_WINDOW_MS
+      activeDevices = devices.filter(
+        d => d.lastSeenMs !== null && now - d.lastSeenMs <= ACTIVE_WINDOW_MS
       ).length;
     } catch {
       const downPayload: HealthResponse = {

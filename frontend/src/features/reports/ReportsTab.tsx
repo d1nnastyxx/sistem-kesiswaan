@@ -28,6 +28,52 @@ import { ReportStatusBadge } from '@/components/shared/StatusBadge';
 import { useAdminReportsQuery, useVerifyReportMutation } from '@/hooks/use-api-queries';
 import { verifyReportSchema } from '@/schemas';
 
+const SAFE_DATA_MIME_RE = /^data:(image\/(jpeg|jpg|png|webp|gif|heic|heif)|video\/(mp4|webm|quicktime|3gpp)|audio\/(mpeg|mp4|ogg|wav|webm|aac)|application\/(pdf|msword|vnd\.openxmlformats-officedocument\.wordprocessingml\.document));base64,/i;
+
+function isSafeEvidenceUrl(url: string): boolean {
+  if (!url) return false;
+  if (url.startsWith('data:')) return SAFE_DATA_MIME_RE.test(url);
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'drive.google.com' ||
+      host === 'lh3.googleusercontent.com' ||
+      host === 'blob.vercel-storage.com' ||
+      host.endsWith('.blob.vercel-storage.com')
+    ) {
+      return true;
+    }
+    const configuredSupabase = String(import.meta.env.VITE_SUPABASE_URL ?? '').trim();
+    if (configuredSupabase) {
+      try {
+        const supa = new URL(configuredSupabase);
+        if (
+          supa.protocol === 'https:' &&
+          host === supa.hostname.toLowerCase() &&
+          parsed.pathname.startsWith('/storage/v1/object/')
+        ) {
+          return true;
+        }
+      } catch {
+        // ignore invalid VITE_SUPABASE_URL
+      }
+    }
+    if (host.endsWith('.supabase.co') && parsed.pathname.startsWith('/storage/v1/object/')) {
+      return true;
+    }
+    const extra = String(import.meta.env.VITE_ALLOWED_EVIDENCE_HOSTS ?? '')
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    return extra.some((h) => host === h || host.endsWith(`.${h}`));
+  } catch {
+    return false;
+  }
+}
+
 export function ReportsTab() {
   const reportsQuery = useAdminReportsQuery();
   const verifyMutation = useVerifyReportMutation();
@@ -91,6 +137,13 @@ export function ReportsTab() {
   };
 
   const renderMediaViewer = (ev: Evidence) => {
+    if (!isSafeEvidenceUrl(ev.url)) {
+      return (
+        <div className="rounded-lg border border-destructive/30 bg-destructive/10 p-4 text-center text-xs text-destructive">
+          Lampiran diblokir demi keamanan (tipe atau tautan tidak valid).
+        </div>
+      );
+    }
     const mime = String(ev.type || '').toLowerCase();
     const isImage = mime.startsWith('image/') || ev.url.startsWith('data:image/');
     const isVideo = mime.startsWith('video/') || ev.url.startsWith('data:video/');
@@ -127,8 +180,8 @@ export function ReportsTab() {
   };
 
   return (
-    <div className="space-y-4">
-      <Card>
+    <div className="min-w-0 space-y-4">
+      <Card className="min-w-0">
         <CardHeader>
           <div className="flex items-center gap-2">
             <ShieldCheck className="h-5 w-5 text-sky-600 dark:text-sky-400" />
@@ -264,7 +317,7 @@ export function ReportsTab() {
             <div className="space-y-4">
               {renderMediaViewer(previewEvidence)}
               <DialogFooter className="gap-2">
-                {previewEvidence.url.startsWith('https://') && (
+                {isSafeEvidenceUrl(previewEvidence.url) && previewEvidence.url.startsWith('https://') && (
                   <Button asChild variant="outline">
                     <a href={previewEvidence.url} target="_blank" rel="noopener noreferrer">
                       <ExternalLink className="h-4 w-4" />
@@ -272,12 +325,14 @@ export function ReportsTab() {
                     </a>
                   </Button>
                 )}
+                {isSafeEvidenceUrl(previewEvidence.url) && (
                 <Button asChild>
                   <a href={previewEvidence.url} download={previewEvidence.name || 'bukti'}>
                     <Download className="h-4 w-4" />
                     Download Lampiran
                   </a>
                 </Button>
+                )}
               </DialogFooter>
             </div>
           )}

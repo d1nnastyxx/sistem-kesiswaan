@@ -1,4 +1,4 @@
-import { call, createRes, resetDb, sessionFor, addMember, db, ADMIN_PASS, isStdError } from './_helpers.js';
+import { call, createRes, resetDb, sessionFor, addMember, dataStore, ADMIN_PASS, isStdError } from './_helpers.js';
 import { test, beforeEach, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
@@ -9,12 +9,12 @@ import auth from '../api/auth.js';
 import users from '../api/users.js';
 import violations from '../api/violations.js';
 import { rateLimit, cleanStr, getBody, sendError, HttpError, cleanInt } from '../api/_core.js';
-import type { ApiRequest, Member, PendingMember, RegistrationInvite } from '../types/index.js';
+import type { ApiRequest, RegistrationInvite } from '../types/index.js';
 
 beforeEach(resetDb);
 
 describe('Rate limiting', () => {
-  test('helper rateLimit(key, max, window) berbasis db', async () => {
+  test('helper rateLimit(key, max, window) berbasis SQL', async () => {
     for (let i = 1; i <= 3; i++) assert.equal((await rateLimit('unit', 3, 60)).allowed, true);
     const blocked = await rateLimit('unit', 3, 60);
     assert.equal(blocked.allowed, false);
@@ -103,7 +103,7 @@ describe('Rate limiting', () => {
       body: { action: 'self_register', code, nisn: '0000000099', name: 'Pendaftar', pin: '1234' }
     });
     assert.ok(isStdError(blocked, 429, 'RATE_LIMITED'));
-    const pend = await db.getItem<PendingMember>('pending_members', '0000000010');
+    const pend = await dataStore.pendingMembers.getByNisn('0000000010');
     assert.equal(pend?.nisn, '0000000010');
     const okOtherIp = await call(users, {
       method: 'POST',
@@ -163,7 +163,7 @@ describe('Validasi body & sanitasi', () => {
       token: t,
       body: { action: 'save', nisn: '0011111111', name: '  Budi\u0000\r\nSantoso ', kelas: ' xii-a ' }
     });
-    const m = await db.getItem<Member>('members', '0011111111');
+    const m = await dataStore.members.getByNisn('0011111111');
     assert.equal(m?.name, 'Budi Santoso');
     assert.equal(m?.kelas, 'XII-A');
   });
@@ -179,16 +179,16 @@ describe('Validasi body & sanitasi', () => {
 
   test('error internal tidak membocorkan pesan asli', async () => {
     await addMember('0011111111');
-    const orig = db.getAll;
-    db.getAll = async () => {
-      throw new Error('REDIS SECRET TOKEN abc123');
+    const orig = dataStore.members.list;
+    dataStore.members.list = async () => {
+      throw new Error('POSTGRES SECRET CREDENTIAL abc123');
     };
     try {
       const r = await call<{ ok: false; code: string; error: string }>(users, { token: await sessionFor('super_admin') });
       assert.ok(isStdError(r, 500, 'INTERNAL_ERROR'));
       assert.doesNotMatch(r.body.error, /SECRET|abc123/);
     } finally {
-      db.getAll = orig;
+      dataStore.members.list = orig;
     }
   });
 });
@@ -208,7 +208,14 @@ describe('server.ts standalone (dist/server.js): security headers & batas body',
   before(async () => {
     proc = spawn(process.execPath, [serverEntry], {
       cwd: projectRoot,
-      env: { ...process.env, PORT: '0', DB_PROVIDER: 'memory', DB_DRIVER: 'memory', MAX_BODY_MB: '0.05' },
+      env: {
+        ...process.env,
+        PORT: '0',
+        DB_DRIVER: 'sqlite',
+        DATABASE_URL: ':memory:',
+        REDIS_ENABLED: 'false',
+        MAX_BODY_MB: '0.05'
+      },
       stdio: ['ignore', 'pipe', 'pipe']
     });
     base = await new Promise<string>((resolve, reject) => {

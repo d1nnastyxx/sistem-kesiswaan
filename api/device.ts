@@ -1,16 +1,15 @@
 import {
-  db, getWibNow, isDevice, requireRole, getConfig,
+  dataStore, isDevice, requireRole, getConfig,
   sendError, handleError, methodNotAllowed, getBody, cleanStr, cleanInt, BODY_LIMITS,
   writeAudit, queryStr
 } from './_core.js';
+import { CACHE_KEYS, CACHE_TTL, getCacheStore } from './_cache/index.js';
 import type {
   ApiRequest,
   ApiResponse,
   DeviceInfo,
-  Member,
   PendingUidCapture,
   RegModeState,
-  UnknownUidLog,
   WifiConfig
 } from '../types/index.js';
 
@@ -19,51 +18,63 @@ const cleanDeviceId = (v: unknown): string =>
 
 const cleanIp = (v: unknown): string => cleanStr(v, 45).replace(/[^0-9a-fA-F.:]/g, '');
 
+async function getCachedSyncBodyLines(): Promise<string[]> {
+  const cache = getCacheStore();
+  const cached = await cache.get<string[]>(CACHE_KEYS.deviceSyncPayload());
+  if (Array.isArray(cached)) return cached;
+
+  const [config, wifiCfg, membersWithUid] = await Promise.all([
+    getConfig(),
+    dataStore.appConfig.get<WifiConfig>('device_wifi'),
+    dataStore.members.list({ hasUid: true, limit: 5000 })
+  ]);
+
+  const w: Partial<WifiConfig> = wifiCfg ?? {};
+  const lines: string[] = [
+    `LATE=${config.lateLimit}`,
+    `OUT=${config.checkoutStart}`
+  ];
+
+  // WiFi Prioritas + WiFi Cadangan
+  if (w.p1_ssid) lines.push(`WP1=${w.p1_ssid}\t${w.p1_pass || ''}`);
+  if (w.p2_ssid) lines.push(`WP2=${w.p2_ssid}\t${w.p2_pass || ''}`);
+  if (w.p3_ssid) lines.push(`WP3=${w.p3_ssid}\t${w.p3_pass || ''}`);
+  if (w.b1_ssid) lines.push(`WB1=${w.b1_ssid}\t${w.b1_pass || ''}`);
+  if (w.b2_ssid) lines.push(`WB2=${w.b2_ssid}\t${w.b2_pass || ''}`);
+  if (w.b3_ssid) lines.push(`WB3=${w.b3_ssid}\t${w.b3_pass || ''}`);
+
+  // Cache ringan UID -> Nama untuk mode offline total
+  for (const m of membersWithUid) {
+    if (m.uid) {
+      lines.push(`U=${m.uid}\t${String(m.name || '').replace(/[\r\n\t]/g, ' ').slice(0, 24)}`);
+    }
+  }
+
+  await cache.set(CACHE_KEYS.deviceSyncPayload(), lines, CACHE_TTL.DEVICE_SYNC);
+  return lines;
+}
+
 export default async function handler(req: ApiRequest, res: ApiResponse): Promise<unknown> {
   try {
     // 1. ENDPOINT KHUSUS ESP32: SYNC CONFIG, MULTI-WIFI, JAM & CACHE RINGAN (HEMAT RAM)
     //    Kontrak DIBEKUKAN: text/plain baris KEY=VALUE.
     if (req.method === 'GET' && isDevice(req)) {
       const deviceId = cleanDeviceId(queryStr(req.query?.deviceId));
-      const [config, wifiCfg, membersMap] = await Promise.all([
-        getConfig(),
-        db.get<WifiConfig>('device_wifi'),
-        db.getAll<Member>('members')
+      const ip = cleanIp(queryStr(req.query?.ip));
+      const rawBuf = queryStr(req.query?.buf);
+      const parsedBuf = rawBuf !== '' ? cleanInt(rawBuf, 0, 100000, 0) : undefined;
+
+      const [staticLines] = await Promise.all([
+        getCachedSyncBodyLines(),
+        dataStore.devices.upsertHeartbeat({
+          deviceId,
+          lastSeen: Date.now(),
+          ip: ip || undefined,
+          bufferCount: parsedBuf
+        })
       ]);
 
-      const now = getWibNow();
-      const existingDev = await db.getItem<DeviceInfo>('devices', deviceId);
-      const updatedDev: DeviceInfo = {
-        ...(existingDev ?? {}),
-        deviceId,
-        lastSeen: now.full,
-        ip: cleanIp(queryStr(req.query?.ip)) || existingDev?.ip || '',
-        bufferCount: cleanInt(queryStr(req.query?.buf), 0, 100000, Number(existingDev?.bufferCount || 0))
-      };
-      await db.setItem<DeviceInfo>('devices', deviceId, updatedDev);
-
-      const w: Partial<WifiConfig> = wifiCfg ?? {};
-      const lines: string[] = [
-        `EPOCH=${Math.floor(Date.now() / 1000)}`,
-        `LATE=${config.lateLimit}`,
-        `OUT=${config.checkoutStart}`
-      ];
-
-      // WiFi Prioritas + WiFi Cadangan
-      if (w.p1_ssid) lines.push(`WP1=${w.p1_ssid}\t${w.p1_pass || ''}`);
-      if (w.p2_ssid) lines.push(`WP2=${w.p2_ssid}\t${w.p2_pass || ''}`);
-      if (w.p3_ssid) lines.push(`WP3=${w.p3_ssid}\t${w.p3_pass || ''}`);
-      if (w.b1_ssid) lines.push(`WB1=${w.b1_ssid}\t${w.b1_pass || ''}`);
-      if (w.b2_ssid) lines.push(`WB2=${w.b2_ssid}\t${w.b2_pass || ''}`);
-      if (w.b3_ssid) lines.push(`WB3=${w.b3_ssid}\t${w.b3_pass || ''}`);
-
-      // Cache ringan UID -> Nama untuk mode offline total
-      for (const m of Object.values(membersMap)) {
-        if (m.uid) {
-          lines.push(`U=${m.uid}\t${String(m.name || '').replace(/[\r\n\t]/g, ' ').slice(0, 24)}`);
-        }
-      }
-
+      const lines = [`EPOCH=${Math.floor(Date.now() / 1000)}`, ...staticLines];
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
       return res.status(200).send(lines.join('\n'));
     }
@@ -73,16 +84,21 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
       const sess = await requireRole(req, res, ['super_admin']);
       if (!sess) return;
       if (queryStr(req.query?.action) === 'poll_uid') {
-        const pending = await db.get<PendingUidCapture>('pending_uid');
-        if (pending) await db.del('pending_uid');
+        const pending = await dataStore.transaction(async (tx) => {
+          const cap = await tx.appConfig.get<PendingUidCapture>('pending_uid');
+          if (cap) await tx.appConfig.delete('pending_uid');
+          return cap;
+        });
         return res.status(200).json({ pending: pending ?? null });
       }
-      const [devicesMap, wifiCfg, unknownLogs, regMode] = await Promise.all([
-        db.getAll<DeviceInfo>('devices'),
-        db.get<WifiConfig>('device_wifi'),
-        db.getLogs<UnknownUidLog>('unknown_logs', 100),
-        db.get<RegModeState>('reg_mode')
+      const [devicesList, wifiCfg, unknownLogs, regMode] = await Promise.all([
+        dataStore.devices.list(),
+        dataStore.appConfig.get<WifiConfig>('device_wifi'),
+        dataStore.unknownUidLogs.list({ limit: 100 }),
+        dataStore.appConfig.get<RegModeState>('reg_mode')
       ]);
+
+      const devices: DeviceInfo[] = devicesList.map(({ lastSeenMs: _ms, ...d }) => d);
       // Password WiFi hanya dikirim utuh ke Root Admin
       const wifi: Record<string, string> = {};
       if (wifiCfg) {
@@ -94,7 +110,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         }
       }
       return res.status(200).json({
-        devices: Object.values(devicesMap),
+        devices,
         wifi,
         unknownLogs,
         regModeActive: Boolean(regMode && regMode.active)
@@ -108,16 +124,18 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
     // 3. ESP32 LAPOR STATUS (HEARTBEAT)
     if (action === 'heartbeat' && isDevice(req)) {
       const deviceId = cleanDeviceId(body.deviceId);
-      const existing = await db.getItem<DeviceInfo>('devices', deviceId);
-      const updated: DeviceInfo = {
-        ...(existing ?? {}),
+      const ip = cleanIp(body.ip);
+      const bufferCount =
+        body.bufferCount !== undefined ? cleanInt(body.bufferCount, 0, 100000, 0) : undefined;
+      const lastUid = cleanStr(body.lastUid, 32).toUpperCase();
+
+      await dataStore.devices.upsertHeartbeat({
         deviceId,
-        ip: cleanIp(body.ip) || existing?.ip || '',
-        bufferCount: cleanInt(body.bufferCount, 0, 100000, Number(existing?.bufferCount || 0)),
-        lastUid: cleanStr(body.lastUid, 32).toUpperCase() || existing?.lastUid || '',
-        lastSeen: getWibNow().full
-      };
-      await db.setItem<DeviceInfo>('devices', deviceId, updated);
+        ip: ip || undefined,
+        bufferCount,
+        lastUid: lastUid || undefined,
+        lastSeen: Date.now()
+      });
       return res.status(200).json({ ok: true });
     }
     if (action === 'heartbeat') {
@@ -147,23 +165,29 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         wifiData.p3_ssid = ssid(body.p3_ssid);
         wifiData.p3_pass = pass(body.p3_pass);
       }
-      await db.set<WifiConfig>('device_wifi', wifiData);
+      await dataStore.appConfig.set<WifiConfig>('device_wifi', wifiData);
+      await getCacheStore().delete(CACHE_KEYS.deviceSyncPayload());
       await writeAudit(sess, 'SAVE_WIFI', 'device_wifi', 'Konfigurasi Multi-WiFi diperbarui');
       return res.status(200).json({ ok: true, wifi: wifiData });
     }
 
     // 5. AKTIFKAN / MATIKAN MODE SCAN KARTU BARU (TTL 2 MENIT)
     if (action === 'set_reg_mode') {
-      const sess = await requireRole(req, res, ['super_admin', 'tatib']);
+      const sess = await requireRole(req, res, ['super_admin']);
       if (!sess) return;
-      if (body.enabled) {
-        await Promise.all([
-          db.set<RegModeState>('reg_mode', { active: true, by: sess.id }, 120),
-          db.del('pending_uid')
-        ]);
-      } else {
-        await Promise.all([db.del('reg_mode'), db.del('pending_uid')]);
-      }
+      await dataStore.transaction(async (tx) => {
+        if (body.enabled) {
+          await tx.appConfig.set<RegModeState>(
+            'reg_mode',
+            { active: true, by: sess.id },
+            Date.now() + 120_000
+          );
+          await tx.appConfig.delete('pending_uid');
+        } else {
+          await tx.appConfig.delete('reg_mode');
+          await tx.appConfig.delete('pending_uid');
+        }
+      });
       return res.status(200).json({ ok: true, enabled: Boolean(body.enabled) });
     }
 
@@ -171,7 +195,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
     if (action === 'clear_unknown') {
       const sess = await requireRole(req, res, ['super_admin']);
       if (!sess) return;
-      await db.del('unknown_logs');
+      await dataStore.unknownUidLogs.deleteAll();
       return res.status(200).json({ ok: true });
     }
 

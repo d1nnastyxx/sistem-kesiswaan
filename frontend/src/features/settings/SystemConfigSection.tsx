@@ -113,8 +113,8 @@ export function SystemConfigSection({ isRoot, attendanceDate }: SystemConfigSect
   const activeTargetInfo = CRITICAL_TARGETS.find((c) => c.target === pendingClear);
 
   return (
-    <div className="space-y-4">
-      <Card>
+    <div className="min-w-0 space-y-4">
+      <Card className="min-w-0">
         <CardHeader>
           <div className="flex items-center gap-2">
             <Settings2 className="h-5 w-5 text-sky-600 dark:text-sky-400" />
@@ -185,7 +185,7 @@ export function SystemConfigSection({ isRoot, attendanceDate }: SystemConfigSect
               />
             </div>
             <div className="sm:col-span-2 lg:col-span-5">
-              <Button type="submit" disabled={saveConfigMutation.isPending}>
+              <Button type="submit" className="w-full sm:w-auto" disabled={saveConfigMutation.isPending}>
                 {saveConfigMutation.isPending && <Loader2 className="h-4 w-4 animate-spin" />}
                 Simpan Pengaturan Sistem
               </Button>
@@ -195,7 +195,7 @@ export function SystemConfigSection({ isRoot, attendanceDate }: SystemConfigSect
       </Card>
 
       {isRoot && (
-        <Card className="border-destructive/30">
+        <Card className="min-w-0 border-destructive/30">
           <CardHeader>
             <div className="flex items-center gap-2">
               <ShieldAlert className="h-5 w-5 text-destructive" />
@@ -210,14 +210,14 @@ export function SystemConfigSection({ isRoot, attendanceDate }: SystemConfigSect
           </CardHeader>
           <CardContent className="space-y-4">
             <div className="flex flex-wrap items-end gap-3">
-              <div className="space-y-1.5">
+              <div className="w-full space-y-1.5 sm:w-auto">
                 <Label htmlFor="clog-date">Tanggal Target (untuk Hapus Absensi)</Label>
                 <Input
                   id="clog-date"
                   type="date"
                   value={logDate}
                   onChange={(e) => setLogDate(e.target.value)}
-                  className="w-48"
+                  className="w-full sm:w-48"
                 />
               </div>
             </div>

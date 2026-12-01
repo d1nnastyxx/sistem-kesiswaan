@@ -1,9 +1,9 @@
 {
   "name": "kesiswaan-smada",
-  "version": "2.4.0",
+  "version": "4.0.0",
   "type": "module",
   "engines": {
-    "node": ">=18.17"
+    "node": ">=22.5.0"
   },
   "scripts": {
     "dev": "node scripts/dev.mjs",
@@ -14,15 +14,23 @@
     "build": "npm run build:backend && npm run build:frontend",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "typecheck:frontend": "npm --prefix frontend run typecheck",
+    "db:generate": "drizzle-kit generate",
+    "db:migrate": "tsx scripts/migrate.ts",
+    "db:push": "drizzle-kit push",
     "start": "node dist/server.js",
     "pretest": "npm run build",
     "test": "node --test dist/tests"
   },
   "dependencies": {
-    "@upstash/redis": "^1.34.3"
+    "@upstash/redis": "^1.34.7",
+    "drizzle-orm": "^0.45.4",
+    "ioredis": "^5.6.0",
+    "postgres": "^3.4.10",
+    "zod": "^3.24.2"
   },
   "devDependencies": {
     "@types/node": "^25.5.0",
+    "drizzle-kit": "^0.31.11",
     "tsx": "^4.21.0",
     "typescript": "^6.0.2"
   }

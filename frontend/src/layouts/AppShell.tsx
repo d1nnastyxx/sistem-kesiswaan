@@ -1,4 +1,4 @@
-import type * as React from 'react';
+import * as React from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
   ClipboardCheck,
@@ -40,19 +40,25 @@ export function AppShell({
   const { theme, toggleTheme } = useTheme();
   const navigate = useNavigate();
   const location = useLocation();
+  const [menuOpen, setMenuOpen] = React.useState(false);
+
+  React.useEffect(() => {
+    setMenuOpen(false);
+  }, [location.pathname]);
 
   const handleLogout = async () => {
+    setMenuOpen(false);
     await logout();
     navigate('/', { replace: true });
   };
 
   return (
-    <div className="min-h-screen bg-background text-foreground">
+    <div className="min-h-dvh w-full overflow-x-clip bg-background text-foreground">
       <header className="sticky top-0 z-30 border-b border-border bg-card/90 backdrop-blur-md">
         <div
-          className={`mx-auto flex h-16 ${maxWidthClass} items-center justify-between gap-3 px-4 sm:px-6`}
+          className={`mx-auto flex h-16 w-full ${maxWidthClass} items-center justify-between gap-2 sm:gap-3 px-3 sm:px-6`}
         >
-          <div className="flex min-w-0 items-center gap-3">
+          <div className="flex min-w-0 flex-1 items-center gap-2.5 sm:gap-3">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground shadow-xs">
               <Shield className="h-5 w-5" />
             </div>
@@ -60,7 +66,7 @@ export function AppShell({
               <div className="flex items-center gap-2">
                 <h1 className="truncate text-sm font-semibold sm:text-base">{title}</h1>
                 {config?.schoolName && (
-                  <span className="hidden text-xs text-muted-foreground md:inline">
+                  <span className="hidden truncate text-xs text-muted-foreground md:inline">
                     • {config.schoolName}
                   </span>
                 )}
@@ -71,7 +77,7 @@ export function AppShell({
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
             {isAdmin && (
               <nav className="hidden items-center gap-1 sm:flex" aria-label="Navigasi Portal">
                 <Button
@@ -108,7 +114,7 @@ export function AppShell({
             </Button>
 
             {user && (
-              <DropdownMenu>
+              <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen} modal={false}>
                 <DropdownMenuTrigger asChild>
                   <Button variant="outline" size="sm" className="gap-2">
                     <UserCircle2 className="h-4 w-4 shrink-0" />
@@ -120,21 +126,29 @@ export function AppShell({
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end" className="w-56">
                   <DropdownMenuLabel>
-                    <div className="font-medium text-foreground">{user.fullName}</div>
-                    <div className="text-xs font-normal text-muted-foreground">
+                    <div className="truncate font-medium text-foreground">{user.fullName}</div>
+                    <div className="truncate text-xs font-normal text-muted-foreground">
                       {user.id} • {ROLE_LABELS[user.role]}
                     </div>
                   </DropdownMenuLabel>
                   <DropdownMenuSeparator />
                   {isAdmin && (
                     <>
-                      <DropdownMenuItem asChild className="sm:hidden">
+                      <DropdownMenuItem
+                        asChild
+                        className="sm:hidden"
+                        onSelect={() => setMenuOpen(false)}
+                      >
                         <Link to="/admin">
                           <LayoutDashboard className="h-4 w-4" />
                           Dashboard Admin
                         </Link>
                       </DropdownMenuItem>
-                      <DropdownMenuItem asChild className="sm:hidden">
+                      <DropdownMenuItem
+                        asChild
+                        className="sm:hidden"
+                        onSelect={() => setMenuOpen(false)}
+                      >
                         <Link to="/tatib">
                           <ClipboardCheck className="h-4 w-4" />
                           Portal Tatib / UKS
@@ -144,7 +158,7 @@ export function AppShell({
                     </>
                   )}
                   <DropdownMenuItem
-                    onClick={() => void handleLogout()}
+                    onSelect={() => void handleLogout()}
                     className="text-destructive focus:text-destructive"
                   >
                     <LogOut className="h-4 w-4" />
@@ -157,7 +171,9 @@ export function AppShell({
         </div>
       </header>
 
-      <main className={`mx-auto ${maxWidthClass} px-4 py-6 sm:px-6 pb-16`}>{children}</main>
+      <main className={`mx-auto w-full min-w-0 ${maxWidthClass} px-3 py-5 sm:px-6 sm:py-6 pb-16`}>
+        {children}
+      </main>
     </div>
   );
 }

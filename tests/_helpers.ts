@@ -1,6 +1,7 @@
 import './_setup.js';
-import { db } from '../api/_db.js';
-import { hashSecret } from '../api/_core.js';
+import { dataStore } from '../api/_db.js';
+import { createSession, hashSecret } from '../api/_core.js';
+import { noopCache, setCacheStore } from '../api/_cache/index.js';
 import type {
   ApiErrorResponse,
   ApiHandler,
@@ -11,13 +12,11 @@ import type {
   Member,
   MemberType,
   QueryParams,
-  RfidMapping,
-  StaffRecord,
   StaffRole,
   UserRole
 } from '../types/index.js';
 
-export { db };
+export { dataStore };
 export const ADMIN_PASS = process.env.ADMIN_PASS ?? 'root-secret-123';
 export const DEVICE_KEY = process.env.DEVICE_KEY ?? 'test-device-key';
 
@@ -85,10 +84,11 @@ export async function call<T = Record<string, unknown>>(
 }
 
 export async function resetDb(): Promise<void> {
-  if (db._reset) await db._reset();
+  setCacheStore(noopCache);
+  if (dataStore._resetForTests) await dataStore._resetForTests();
 }
 
-/** Buat sesi langsung di db untuk role tertentu. Return token. */
+/** Buat sesi langsung di SQL untuk role tertentu. Return token. */
 export async function sessionFor(role: UserRole, extra: Partial<AuthUser> = {}): Promise<string> {
   const defaults: Record<UserRole, Omit<AuthUser, 'role'>> = {
     root_admin: { id: 'admin', fullName: 'Root Admin (Induk)' },
@@ -98,18 +98,19 @@ export async function sessionFor(role: UserRole, extra: Partial<AuthUser> = {}):
     user: { id: '0081234567', fullName: 'Siswa Satu', kelas: 'XII-A', type: 'siswa' }
   };
   const token = `tok_${role}_${Math.random().toString(36).slice(2)}`;
-  await db.set<AuthUser>(`sess:${token}`, { ...defaults[role], ...extra, role }, 3600);
+  await createSession(token, { ...defaults[role], ...extra, role }, 3600);
   return token;
 }
 
 export async function addStaff(username: string, role: StaffRole, password: string): Promise<void> {
-  const rec: StaffRecord = {
+  await dataStore.staff.upsert({
+    username,
     fullName: `Staff ${username}`,
     role,
     active: true,
-    passHash: hashSecret(password)
-  };
-  await db.setItem<StaffRecord>('staff', username, rec);
+    passHash: hashSecret(password),
+    tokenVersion: 1
+  });
 }
 
 export interface AddMemberOptions {
@@ -123,12 +124,24 @@ export interface AddMemberOptions {
 
 export async function addMember(
   nisn: string,
-  { name = `Siswa ${nisn}`, kelas = 'XII-A', uid = '', points = 0, pin = '123456', type = 'siswa' }: AddMemberOptions = {}
+  {
+    name = `Siswa ${nisn}`,
+    kelas = 'XII-A',
+    uid = '',
+    points = 0,
+    pin = '123456',
+    type = 'siswa'
+  }: AddMemberOptions = {}
 ): Promise<Member> {
-  const rec: Member = { nisn, name, kelas, type, uid, pinHash: hashSecret(pin), points };
-  await db.setItem<Member>('members', nisn, rec);
-  if (uid) await db.setItem<RfidMapping>('rfid_map', uid, { nisn });
-  return rec;
+  return dataStore.members.upsert({
+    nisn,
+    name,
+    kelas,
+    type,
+    uid: uid || null,
+    pinHash: hashSecret(pin),
+    points
+  });
 }
 
 /** Standar kontrak error: { ok:false, code, error } */

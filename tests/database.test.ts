@@ -2,78 +2,75 @@ import './_setup.js';
 import { test, describe, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  db,
-  createDatabaseAdapter,
-  resolveDatabaseProvider,
-  createMemoryAdapter,
-  createRedisAdapter,
-  UnsupportedProviderError,
+  dataStore,
+  createDataStore,
+  resolveDatabaseDriver,
+  UnsupportedDriverError,
   DatabaseConfigError,
-  PLANNED_PROVIDERS
+  computeAcademicYearFromDate,
+  resolveAcademicYear
 } from '../api/_db.js';
 import { claimTx, runIdempotent } from '../api/_core.js';
 
 beforeEach(async () => {
-  if (db._reset) await db._reset();
+  if (dataStore._resetForTests) await dataStore._resetForTests();
 });
 
-describe('Database-Agnostic Architecture (Ports & Adapters)', () => {
-  test('1-3. Provider configuration: default Redis, mendukung DB_PROVIDER dan DB_DRIVER', () => {
-    assert.equal(resolveDatabaseProvider({}), 'redis');
-    assert.equal(resolveDatabaseProvider({ DB_DRIVER: 'memory' }), 'memory');
-    assert.equal(resolveDatabaseProvider({ DB_PROVIDER: 'redis', DB_DRIVER: 'memory' }), 'redis');
-    assert.equal(resolveDatabaseProvider({ DB_PROVIDER: '  POSTGRES ' }), 'postgres');
-
-    const redisAdapter = createDatabaseAdapter({ env: {} });
-    assert.equal(redisAdapter.provider, 'redis');
-    assert.equal(redisAdapter.driver, 'redis');
-    assert.equal(redisAdapter.capabilities.ttl, true);
-    assert.equal(redisAdapter.capabilities.atomicSetNX, true);
-    assert.equal(redisAdapter.capabilities.atomicIncr, true);
+describe('Drizzle Multi-Database SQL Architecture (PostgreSQL & SQLite)', () => {
+  test('1-3. Driver resolution: produksi default postgres, lokal default sqlite, DB_DRIVER eksplisit', () => {
+    assert.equal(resolveDatabaseDriver({}), 'sqlite');
+    assert.equal(resolveDatabaseDriver({ NODE_ENV: 'production' }), 'postgres');
+    assert.equal(resolveDatabaseDriver({ VERCEL_ENV: 'production' }), 'postgres');
+    assert.equal(resolveDatabaseDriver({ DB_DRIVER: '  POSTGRES ' }), 'postgres');
+    assert.equal(resolveDatabaseDriver({ NODE_ENV: 'production', DB_DRIVER: 'sqlite' }), 'sqlite');
   });
 
-  test('4-5. In-memory adapter & Upstash-like serialization compatibility', async () => {
-    const mem = createMemoryAdapter({ prefix: 'unit' });
-    assert.equal(mem.provider, 'memory');
-    await mem.connect();
-    assert.equal(await mem.ping(), 'PONG');
+  test('4-5. SQLite :memory: Drizzle repository CRUD & leading-zero NISN string integrity', async () => {
+    const memStore = createDataStore({ driver: 'sqlite', databaseUrl: ':memory:' });
+    try {
+      assert.equal(memStore.driver, 'sqlite');
+      assert.equal(await memStore.ping(), 'PONG');
 
-    await mem.set('cfg', { a: 1, b: 'ok' });
-    assert.deepEqual(await mem.get('cfg'), { a: 1, b: 'ok' });
+      await memStore.appConfig.set('cfg', { a: 1, b: 'ok' });
+      assert.deepEqual(await memStore.appConfig.get('cfg'), { a: 1, b: 'ok' });
 
-    await mem.setItem('members', '0012345678', { nisn: '0012345678', name: 'Ani' });
-    const loaded = await mem.getItem<{ nisn: string; name: string }>('members', '0012345678');
-    assert.equal(loaded?.nisn, '0012345678');
-    assert.equal(typeof loaded?.nisn, 'string');
+      await memStore.members.create({
+        nisn: '0012345678',
+        name: 'Ani',
+        kelas: 'XII-A',
+        type: 'siswa',
+        uid: 'UID001'
+      });
+      const loaded = await memStore.members.getByNisn('0012345678');
+      assert.equal(loaded?.nisn, '0012345678');
+      assert.equal(typeof loaded?.nisn, 'string');
 
-    await mem.pushLog('logs', { id: 1 }, 2);
-    await mem.pushLog('logs', { id: 2 }, 2);
-    await mem.pushLog('logs', { id: 3 }, 2);
-    const logs = await mem.getLogs<{ id: number }>('logs', 10);
-    assert.deepEqual(logs, [{ id: 3 }, { id: 2 }]);
-    await mem.disconnect();
+      await memStore.auditLogs.create({ actor: 'A', role: 'root_admin', action: 'ONE' });
+      await memStore.auditLogs.create({ actor: 'A', role: 'root_admin', action: 'TWO' });
+      await memStore.auditLogs.create({ actor: 'A', role: 'root_admin', action: 'THREE' });
+      const logs = await memStore.auditLogs.list({ limit: 2 });
+      assert.deepEqual(logs.map(l => l.action), ['THREE', 'TWO']);
+    } finally {
+      await memStore.close();
+    }
   });
 
-  test('6. DB_PREFIX preservation & key pattern scanning', async () => {
-    const a = createMemoryAdapter({ prefix: 'v2' });
-    const b = createMemoryAdapter({ prefix: 'staging' });
-    await a.set('att:2026-11-28', { ok: true });
-    await a.set('att:2026-11-29', { ok: true });
-    await a.set('other', { ok: true });
-    await b.set('att:2026-11-28', { ok: false });
-
-    assert.deepEqual(await a.keys('att:*'), ['att:2026-11-28', 'att:2026-11-29']);
-    assert.deepEqual(await b.keys('att:*'), ['att:2026-11-28']);
+  test('6. Academic year resolution (WIB Juli-Juni & override ACADEMIC_YEAR)', () => {
+    assert.equal(computeAcademicYearFromDate('2026-06-30'), '2025/2026');
+    assert.equal(computeAcademicYearFromDate('2026-07-01'), '2026/2027');
+    assert.equal(resolveAcademicYear({ date: '2026-06-15', env: {} }), '2025/2026');
+    assert.equal(resolveAcademicYear({ date: '2026-07-15', env: {} }), '2026/2027');
+    assert.equal(
+      resolveAcademicYear({ date: '2026-06-15', env: { ACADEMIC_YEAR: '2027/2028' } }),
+      '2027/2028'
+    );
   });
 
-  test('7-8. Atomic setNX, incr, dan duplicate txId protection', async () => {
-    const first = await db.setNX('lock:1', { owner: 'a' }, 60);
-    const second = await db.setNX('lock:1', { owner: 'b' }, 60);
-    assert.equal(first, true);
-    assert.equal(second, false);
-
-    assert.equal(await db.incr('counter:1', 60), 1);
-    assert.equal(await db.incr('counter:1', 60), 2);
+  test('7-8. Atomic rate limit increment, idempotency claimTx, dan duplicate txId protection', async () => {
+    const first = await dataStore.rateLimits.increment('counter:1', 60);
+    const second = await dataStore.rateLimits.increment('counter:1', 60);
+    assert.equal(first.count, 1);
+    assert.equal(second.count, 2);
 
     const c1 = await claimTx('tx-db-1');
     const c2 = await claimTx('tx-db-1');
@@ -95,44 +92,39 @@ describe('Database-Agnostic Architecture (Ports & Adapters)', () => {
     assert.ok([r1.status, r2.status].includes(200));
   });
 
-  test('9. Leading-zero NISN preservation dalam rfid_map ({ nisn })', async () => {
-    await db.setItem('rfid_map', 'UID001', { nisn: '0012345678' });
-    const mapped = await db.getItem<{ nisn: string }>('rfid_map', 'UID001');
-    assert.deepEqual(mapped, { nisn: '0012345678' });
+  test('9. Leading-zero NISN preservation melalui lookup UID di tabel members', async () => {
+    await dataStore.members.create({
+      nisn: '0012345678',
+      name: 'Nol Depan',
+      kelas: 'X-1',
+      uid: 'UID001'
+    });
+    const mapped = await dataStore.members.findSummaryByUid('UID001');
     assert.equal(mapped?.nisn, '0012345678');
     assert.notEqual(mapped?.nisn, '12345678');
   });
 
   test('10. Database healthCheck()', async () => {
-    const health = await db.healthCheck();
+    const health = await dataStore.healthCheck();
     assert.equal(health.ok, true);
-    assert.equal(health.provider, 'memory');
+    assert.equal(health.driver, 'sqlite');
     assert.equal(typeof health.latencyMs, 'number');
   });
 
-  test('11. Unsupported / planned providers melempar UnsupportedProviderError tanpa silent fallback', () => {
-    for (const p of PLANNED_PROVIDERS) {
+  test('11. Unsupported drivers melempar UnsupportedDriverError tanpa silent fallback', () => {
+    for (const d of ['redis', 'memory', 'oracle-xyz', 'mysql']) {
       assert.throws(
-        () => createDatabaseAdapter({ provider: p }),
-        (err: unknown) => err instanceof UnsupportedProviderError && err.planned === true && err.provider === p,
-        p
+        () => createDataStore({ driver: d }),
+        (err: unknown) => err instanceof UnsupportedDriverError && err.driver === d,
+        d
       );
     }
-    assert.throws(
-      () => createDatabaseAdapter({ provider: 'oracle-xyz' }),
-      (err: unknown) => err instanceof UnsupportedProviderError && err.planned === false
-    );
   });
 
-  test('12. Error propagation: Redis adapter tanpa URL/token melempar DatabaseConfigError', async () => {
-    const unconfiguredRedis = createRedisAdapter({ prefix: 'v2', url: '', token: '' });
-    await assert.rejects(
-      () => unconfiguredRedis.ping(),
+  test('12. Error propagation: PostgreSQL tanpa DATABASE_URL melempar DatabaseConfigError (tanpa fallback SQLite)', () => {
+    assert.throws(
+      () => createDataStore({ driver: 'postgres', env: { DATABASE_URL: '' } }),
       (err: unknown) => err instanceof DatabaseConfigError && err.code === 'DB_CONFIG_ERROR'
     );
-    const health = await unconfiguredRedis.healthCheck();
-    assert.equal(health.ok, false);
-    assert.equal(health.provider, 'redis');
-    assert.equal(health.latencyMs, null);
   });
 });

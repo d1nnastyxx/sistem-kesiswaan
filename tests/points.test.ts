@@ -1,11 +1,11 @@
-import { call, resetDb, sessionFor, addMember, db, DEVICE_KEY, isStdError } from './_helpers.js';
+import { call, resetDb, sessionFor, addMember, dataStore, DEVICE_KEY, isStdError } from './_helpers.js';
 import { test, beforeEach, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import violations from '../api/violations.js';
 import attendance from '../api/attendance.js';
 import reports from '../api/reports.js';
 import { getSanction, MAX_POINTS } from '../api/_core.js';
-import type { AuditLog, Member, ReportRecord, ViolationRecord, YearArchive } from '../types/index.js';
+import type { ViolationRecord, YearArchive } from '../types/index.js';
 
 beforeEach(resetDb);
 
@@ -25,7 +25,7 @@ describe('Batas maksimal 250 poin', () => {
       token: t,
       body: { action: 'submit', nisn: '0011111111', ruleTitle: 'Narkoba', points: 250 }
     });
-    assert.equal((await db.getItem<Member>('members', '0011111111'))?.points, 250);
+    assert.equal((await dataStore.members.getByNisn('0011111111'))?.points, 250);
   });
 
   test('poin input tidak valid / berlebih di-clamp (tidak NaN)', async () => {
@@ -43,7 +43,7 @@ describe('Batas maksimal 250 poin', () => {
       body: { action: 'submit', nisn: '0011111111', ruleTitle: 'X', points: 99999 }
     });
     assert.equal(r2.body.violation.points, 250);
-    assert.equal((await db.getItem<Member>('members', '0011111111'))?.points, 250);
+    assert.equal((await dataStore.members.getByNisn('0011111111'))?.points, 250);
   });
 
   test('ACC pengajuan tatib dibatasi 250', async () => {
@@ -58,7 +58,7 @@ describe('Batas maksimal 250 poin', () => {
       token: await sessionFor('super_admin'),
       body: { action: 'review', id: sub.body.violation.id, decision: 'approved' }
     });
-    assert.equal((await db.getItem<Member>('members', '0011111111'))?.points, 250);
+    assert.equal((await dataStore.members.getByNisn('0011111111'))?.points, 250);
   });
 
   test('poin terlambat otomatis dibatasi 250', async () => {
@@ -68,7 +68,7 @@ describe('Batas maksimal 250 poin', () => {
       headers: { 'x-device-key': DEVICE_KEY },
       body: { action: 'tap', uid: 'AA01', offlineTime: '2026-11-28 08:00:00' }
     });
-    assert.equal((await db.getItem<Member>('members', '0011111111'))?.points, 250);
+    assert.equal((await dataStore.members.getByNisn('0011111111'))?.points, 250);
   });
 
   test('verifikasi laporan valid dibatasi 250', async () => {
@@ -79,7 +79,7 @@ describe('Batas maksimal 250 poin', () => {
       token: u,
       body: { action: 'submit', reportedNisn: '0011111111', chronology: 'Kronologi lengkap kejadian.' }
     });
-    const [rep] = await db.getLogs<ReportRecord>('reports');
+    const [rep] = await dataStore.reports.list();
     assert.ok(rep);
     const sa = await sessionFor('super_admin');
     const r = await call(reports, {
@@ -88,7 +88,7 @@ describe('Batas maksimal 250 poin', () => {
       body: { action: 'verify', id: rep.id, decision: 'valid', points: 100 }
     });
     assert.equal(r.statusCode, 200);
-    assert.equal((await db.getItem<Member>('members', '0011111111'))?.points, 250);
+    assert.equal((await dataStore.members.getByNisn('0011111111'))?.points, 250);
     const again = await call(reports, {
       method: 'POST',
       token: sa,
@@ -109,7 +109,7 @@ describe('Penghargaan & kategori pembinaan (> 75 poin)', () => {
         body: { action: 'add_reward', nisn: '0011111111', rewardId: 'N01' }
       });
       assert.ok(isStdError(r, 400, 'REWARD_NOT_ELIGIBLE'), `poin ${pts}`);
-      assert.equal((await db.getItem<Member>('members', '0011111111'))?.points, pts);
+      assert.equal((await dataStore.members.getByNisn('0011111111'))?.points, pts);
     }
   });
 
@@ -123,7 +123,7 @@ describe('Penghargaan & kategori pembinaan (> 75 poin)', () => {
     });
     assert.equal(r.statusCode, 200);
     assert.equal(r.body.nextPoints, 46);
-    const [entry] = await db.getLogs<ViolationRecord>('violations');
+    const [entry] = await dataStore.violations.list();
     assert.equal(entry?.type, 'reward');
     assert.equal(entry?.points, -30);
   });
@@ -159,7 +159,7 @@ describe('Reset poin kenaikan kelas (arsip wajib)', () => {
       body: { action: 'reset_year' }
     });
     assert.ok(isStdError(r, 412, 'ARCHIVE_REQUIRED'));
-    assert.equal((await db.getItem<Member>('members', '0011111111'))?.points, 100);
+    assert.equal((await dataStore.members.getByNisn('0011111111'))?.points, 100);
   });
 
   test('unduh arsip lalu reset -> poin 0, arsip berisi poin lama, tiket sekali pakai', async () => {
@@ -181,8 +181,8 @@ describe('Reset poin kenaikan kelas (arsip wajib)', () => {
     });
     assert.equal(r.statusCode, 200);
     assert.equal(r.body.resetCount, 2);
-    assert.equal((await db.getItem<Member>('members', '0011111111'))?.points, 0);
-    assert.equal((await db.getItem<Member>('members', '0022222222'))?.points, 0);
+    assert.equal((await dataStore.members.getByNisn('0011111111'))?.points, 0);
+    assert.equal((await dataStore.members.getByNisn('0022222222'))?.points, 0);
 
     const reuse = await call(violations, {
       method: 'POST',
@@ -190,7 +190,7 @@ describe('Reset poin kenaikan kelas (arsip wajib)', () => {
       body: { action: 'reset_year', archiveId: arc.body.archiveId }
     });
     assert.equal(reuse.statusCode, 412);
-    const audit = (await db.getLogs<AuditLog>('audit_staff')).map(a => a.action);
+    const audit = (await dataStore.auditLogs.list()).map(a => a.action);
     assert.ok(audit.includes('RESET_YEAR_POINTS') && audit.includes('EXPORT_YEAR_ARCHIVE'));
   });
 

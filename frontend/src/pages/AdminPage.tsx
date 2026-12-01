@@ -64,15 +64,15 @@ export function AdminPage() {
       title="Dashboard Kesiswaan"
       subtitle={user ? `${user.fullName} • ${ROLE_LABELS[user.role]}` : undefined}
     >
-      <div className="space-y-5">
+      <div className="min-w-0 space-y-5">
         {healthQuery.data && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card px-4 py-2.5 text-xs">
-            <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card px-3.5 py-2.5 text-xs sm:px-4">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
               <Activity
                 className={
                   healthQuery.data.status === 'ok'
-                    ? 'h-4 w-4 text-emerald-500'
-                    : 'h-4 w-4 text-amber-500'
+                    ? 'h-4 w-4 shrink-0 text-emerald-500'
+                    : 'h-4 w-4 shrink-0 text-amber-500'
                 }
               />
               <span className="font-medium">
@@ -92,14 +92,14 @@ export function AdminPage() {
           </div>
         )}
 
-        <Tabs value={activeTab} onValueChange={setActiveTab}>
-          <TabsList className="w-full justify-start">
-            <TabsTrigger value="attendance">
+        <Tabs value={activeTab} onValueChange={setActiveTab} className="min-w-0">
+          <TabsList className="flex w-full max-w-full justify-start overflow-x-auto overscroll-x-contain">
+            <TabsTrigger value="attendance" className="shrink-0">
               <CalendarCheck2 className="h-4 w-4" />
               <span>1. Rekap Absensi</span>
             </TabsTrigger>
 
-            <TabsTrigger value="violations">
+            <TabsTrigger value="violations" className="shrink-0">
               <AlertTriangle className="h-4 w-4" />
               <span>2. Pelanggaran &amp; Penghargaan</span>
               {isAdmin && pendingViolationsCount > 0 && (
@@ -110,7 +110,7 @@ export function AdminPage() {
             </TabsTrigger>
 
             {isAdmin && (
-              <TabsTrigger value="reports">
+              <TabsTrigger value="reports" className="shrink-0">
                 <FileWarning className="h-4 w-4" />
                 <span>3. Laporan Rahasia</span>
                 {pendingReportsCount > 0 && (
@@ -122,7 +122,7 @@ export function AdminPage() {
             )}
 
             {isAdmin && (
-              <TabsTrigger value="registration">
+              <TabsTrigger value="registration" className="shrink-0">
                 <Link2 className="h-4 w-4" />
                 <span>4. Link Register &amp; ACC</span>
                 {pendingRegCount > 0 && (
@@ -134,35 +134,35 @@ export function AdminPage() {
             )}
 
             {isAdmin && (
-              <TabsTrigger value="master">
+              <TabsTrigger value="master" className="shrink-0">
                 <Database className="h-4 w-4" />
                 <span>5. Master, Staff &amp; ESP32</span>
               </TabsTrigger>
             )}
           </TabsList>
 
-          <TabsContent value="attendance">
+          <TabsContent value="attendance" className="min-w-0">
             <AttendanceTab selectedDate={selectedDate} onDateChange={setSelectedDate} />
           </TabsContent>
 
-          <TabsContent value="violations">
+          <TabsContent value="violations" className="min-w-0">
             <ViolationsTab isAdmin={isAdmin} />
           </TabsContent>
 
           {isAdmin && (
-            <TabsContent value="reports">
+            <TabsContent value="reports" className="min-w-0">
               <ReportsTab />
             </TabsContent>
           )}
 
           {isAdmin && (
-            <TabsContent value="registration">
+            <TabsContent value="registration" className="min-w-0">
               <RegistrationTab />
             </TabsContent>
           )}
 
           {isAdmin && (
-            <TabsContent value="master" className="space-y-6">
+            <TabsContent value="master" className="min-w-0 space-y-6">
               <MasterStudentSection externalUidRequest={externalUidRequest} />
               <StaffManagementSection isRoot={isRoot} />
               <Esp32DeviceSection isRoot={isRoot} onUseUid={handleUseUid} />

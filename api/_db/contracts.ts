@@ -1,29 +1,81 @@
-import type { DatabaseProvider } from '../../types/database.js';
+import type { DatabaseDriver } from '../../types/database.js';
 
 export type {
-  DatabaseAdapter,
-  DatabaseCapabilities,
+  AppConfigRepository,
+  AppKvValueType,
+  AttendanceAcademicYearFilters,
+  AttendanceDailyFilters,
+  AttendanceRepository,
+  AttendanceStudentFilters,
+  AttendanceUpsertInput,
+  AuditLogCreateInput,
+  AuditLogListFilters,
+  AuditLogRepository,
+  CacheStore,
+  DatabaseDriver,
   DatabaseHealth,
-  DatabaseProvider,
-  MemoryDatabaseAdapter
+  DataStore,
+  DeviceHeartbeatInput,
+  DeviceRepository,
+  IdempotencyRepository,
+  IdempotencyRow,
+  IdempotencyStatus,
+  InviteCreateInput,
+  InvitePatchInput,
+  InviteRepository,
+  MemberCreateInput,
+  MemberListFilters,
+  MemberPatchInput,
+  MemberRepository,
+  MemberSortField,
+  MemberSummary,
+  PaginationFilter,
+  PendingMemberCreateInput,
+  PendingMemberFilters,
+  PendingMemberPatchInput,
+  PendingMemberRepository,
+  RateLimitRepository,
+  RateLimitRow,
+  ReportCreateInput,
+  ReportEvidenceCreateInput,
+  ReportEvidenceRepository,
+  ReportListFilters,
+  ReportRepository,
+  ReportVerifyResult,
+  SessionCreateInput,
+  SessionRecord,
+  SessionRepository,
+  SortDirection,
+  StaffCreateInput,
+  StaffPatchInput,
+  StaffRepository,
+  StoredAttendanceRow,
+  StoredDeviceRow,
+  StoredReportEvidenceRow,
+  StoredStaffRow,
+  SupportedStorageProvider,
+  UnknownUidCreateInput,
+  UnknownUidListFilters,
+  UnknownUidRepository,
+  ViolationCreateInput,
+  ViolationListFilters,
+  ViolationRepository,
+  ViolationReviewResult
 } from '../../types/database.js';
 
-export const ACTIVE_PROVIDERS: readonly DatabaseProvider[] = ['redis', 'memory'] as const;
+export const SUPPORTED_DRIVERS: readonly DatabaseDriver[] = ['postgres', 'sqlite'] as const;
 
-export const PLANNED_PROVIDERS: readonly DatabaseProvider[] = [
-  'mysql',
-  'postgres',
-  'mongodb',
-  'sqlite'
-] as const;
-
-export const ALL_DATABASE_PROVIDERS: readonly DatabaseProvider[] = [
-  ...ACTIVE_PROVIDERS,
-  ...PLANNED_PROVIDERS
-] as const;
+export type SqliteSynchronousMode = 'NORMAL' | 'FULL';
 
 export interface DatabaseFactoryOptions {
-  provider?: string;
-  prefix?: string;
+  driver?: string;
+  databaseUrl?: string;
+  directUrl?: string;
+  poolMax?: number;
+  idleTimeout?: number;
+  connectTimeout?: number;
+  ssl?: string;
+  sqliteSynchronous?: SqliteSynchronousMode;
+  autoMigrate?: boolean;
   env?: Record<string, string | undefined>;
 }

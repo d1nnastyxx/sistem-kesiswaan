@@ -1,4 +1,4 @@
-const CACHE_NAME = 'kesiswaan-smada-v2.4-static';
+const CACHE_NAME = 'kesiswaan-smada-v4.0-static';
 const SHELL_URLS = ['/', '/index.html', '/manifest.json', '/icons/icon.svg'];
 
 self.addEventListener('install', (event) => {

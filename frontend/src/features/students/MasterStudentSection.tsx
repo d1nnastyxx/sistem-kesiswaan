@@ -216,8 +216,8 @@ export function MasterStudentSection({ externalUidRequest }: MasterStudentSectio
   }, [members, searchQuery, filterType]);
 
   return (
-    <div className="space-y-4">
-      <Card>
+    <div className="min-w-0 space-y-4">
+      <Card className="min-w-0">
         <CardHeader>
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
@@ -240,7 +240,7 @@ export function MasterStudentSection({ externalUidRequest }: MasterStudentSectio
           </div>
         </CardHeader>
         <CardContent className="space-y-4">
-          <form onSubmit={(e) => void handleSaveMember(e)} className="grid gap-3 md:grid-cols-2">
+          <form onSubmit={(e) => void handleSaveMember(e)} className="grid min-w-0 gap-3 md:grid-cols-2">
             <div className="space-y-1.5">
               <Label htmlFor="m-nisn">NISN / NIP (Hanya Angka, 1–18 Digit)</Label>
               <Input
@@ -291,13 +291,13 @@ export function MasterStudentSection({ externalUidRequest }: MasterStudentSectio
 
             <div className="space-y-1.5">
               <Label htmlFor="m-uid">UID Kartu RFID (Opsional)</Label>
-              <div className="flex gap-2">
+              <div className="flex min-w-0 gap-2">
                 <Input
                   id="m-uid"
                   value={uid}
                   onChange={(e) => setUid(e.target.value.toUpperCase())}
-                  placeholder="Ketik UID atau klik Scan ESP32"
-                  className="font-mono"
+                  placeholder="Ketik UID atau klik Scan"
+                  className="min-w-0 flex-1 font-mono"
                 />
                 <Button
                   type="button"
@@ -359,6 +359,7 @@ export function MasterStudentSection({ externalUidRequest }: MasterStudentSectio
               <Button
                 type="button"
                 variant="outline"
+                className="w-full sm:w-auto"
                 disabled={bulkImportMutation.isPending}
                 onClick={() => csvInputRef.current?.click()}
               >
@@ -375,7 +376,7 @@ export function MasterStudentSection({ externalUidRequest }: MasterStudentSectio
       </Card>
 
       {/* Student Management List */}
-      <Card>
+      <Card className="min-w-0">
         <CardHeader className="gap-3">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div>
@@ -384,7 +385,7 @@ export function MasterStudentSection({ externalUidRequest }: MasterStudentSectio
                 Total {filteredMembers.length} dari {members.length} anggota terdaftar.
               </CardDescription>
             </div>
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:items-center">
               <select
                 aria-label="Filter tipe anggota"
                 value={filterType}
@@ -393,7 +394,7 @@ export function MasterStudentSection({ externalUidRequest }: MasterStudentSectio
                     e.target.value === 'siswa' || e.target.value === 'guru' ? e.target.value : 'all'
                   )
                 }
-                className="h-9 rounded-md border border-input bg-background px-2.5 text-sm text-foreground"
+                className="h-9 w-full sm:w-auto rounded-md border border-input bg-background px-2.5 text-sm text-foreground"
               >
                 <option value="all">Semua Tipe</option>
                 <option value="siswa">Siswa</option>
@@ -515,7 +516,7 @@ export function MasterStudentSection({ externalUidRequest }: MasterStudentSectio
             </DialogDescription>
           </DialogHeader>
 
-          <div className="flex flex-col items-center gap-3 rounded-xl border border-border bg-muted/40 py-8 text-center">
+          <div className="flex flex-col items-center gap-3 rounded-xl border border-border bg-muted/40 px-4 py-8 text-center">
             <div className="flex h-14 w-14 items-center justify-center rounded-full bg-sky-500/15 text-sky-500">
               <Radio className="h-7 w-7 animate-pulse" />
             </div>

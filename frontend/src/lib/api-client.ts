@@ -44,10 +44,17 @@ export interface ApiRequestOptions {
   allowOfflineQueue?: boolean;
 }
 
+const API_BASE_URL = String(import.meta.env.VITE_API_BASE_URL ?? '')
+  .trim()
+  .replace(/\/+$/, '');
+
 function buildApiUrl(path: string): string {
-  if (path.startsWith('/api/')) return path;
-  if (path.startsWith('/')) return `/api${path}`;
-  return `/api/${path}`;
+  const normalized = path.startsWith('/api/')
+    ? path
+    : path.startsWith('/')
+      ? `/api${path}`
+      : `/api/${path}`;
+  return API_BASE_URL ? `${API_BASE_URL}${normalized}` : normalized;
 }
 
 function isApiErrorBody(val: unknown): val is Partial<ApiErrorResponse> {

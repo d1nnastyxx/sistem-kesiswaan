@@ -114,9 +114,9 @@ export function Esp32DeviceSection({ isRoot, onUseUid }: Esp32DeviceSectionProps
   ];
 
   return (
-    <div className="space-y-4">
+    <div className="min-w-0 space-y-4">
       {/* Multi-Device Monitoring */}
-      <Card>
+      <Card className="min-w-0">
         <CardHeader>
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex items-center gap-2">
@@ -200,7 +200,7 @@ export function Esp32DeviceSection({ isRoot, onUseUid }: Esp32DeviceSectionProps
 
       {/* Multi-WiFi Config (Root Only) */}
       {isRoot && (
-        <Card>
+        <Card className="min-w-0">
           <CardHeader>
             <div className="flex items-center gap-2">
               <Wifi className="h-5 w-5 text-emerald-600 dark:text-emerald-400" />
@@ -215,7 +215,7 @@ export function Esp32DeviceSection({ isRoot, onUseUid }: Esp32DeviceSectionProps
           </CardHeader>
           <CardContent>
             <form onSubmit={(e) => void handleSaveWifi(e)} className="space-y-4">
-              <div className="grid gap-3 md:grid-cols-2">
+              <div className="grid min-w-0 gap-3 md:grid-cols-2">
                 {wifiSlots.map((slot) => (
                   <React.Fragment key={slot.ssidKey}>
                     <div className="space-y-1.5">
@@ -246,7 +246,7 @@ export function Esp32DeviceSection({ isRoot, onUseUid }: Esp32DeviceSectionProps
                   </React.Fragment>
                 ))}
               </div>
-              <Button type="submit" disabled={saveWifiMutation.isPending}>
+              <Button type="submit" className="w-full sm:w-auto" disabled={saveWifiMutation.isPending}>
                 {saveWifiMutation.isPending && <Loader2 className="h-4 w-4 animate-spin" />}
                 Simpan Konfigurasi Multi-WiFi
               </Button>
@@ -256,7 +256,7 @@ export function Esp32DeviceSection({ isRoot, onUseUid }: Esp32DeviceSectionProps
       )}
 
       {/* Unknown Card Logs */}
-      <Card>
+      <Card className="min-w-0">
         <CardHeader>
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex items-center gap-2">

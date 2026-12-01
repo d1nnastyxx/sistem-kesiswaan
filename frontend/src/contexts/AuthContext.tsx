@@ -2,7 +2,7 @@ import * as React from 'react';
 import type { AppConfig, AuthUser, UserRole } from '@shared/auth';
 import { apiClient, getStoredToken, registerUnauthorizedHandler } from '@/lib/api-client';
 import { hasRoleAccess, STORAGE_KEYS } from '@/lib/constants';
-import { initOfflineListeners, syncOfflineQueue } from '@/lib/offline-queue';
+import { clearOfflineQueue, initOfflineListeners, syncOfflineQueue } from '@/lib/offline-queue';
 import { queryClient } from '@/lib/query-client';
 import type { AuthSessionResponse, LoginResponse } from '@/types/api-responses';
 
@@ -144,6 +144,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // ignore network error on logout
     } finally {
+      clearOfflineQueue();
       clearLocalSession();
     }
   }, [clearLocalSession]);

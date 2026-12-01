@@ -1,18 +1,17 @@
 import {
-  db, getWibNow, genId, requireRole, getConfig, MAX_POINTS, SCHOOL_NAME, runIdempotent,
-  sendError, handleError, methodNotAllowed, getBody, cleanStr, cleanInt, BODY_LIMITS,
+  dataStore, getWibNow, genId, requireRole, getConfig, MAX_POINTS, SCHOOL_NAME, runIdempotent,
+  HttpError, sendError, handleError, methodNotAllowed, getBody, cleanStr, cleanInt, BODY_LIMITS,
   writeAudit, queryStr
 } from './_core.js';
+import { monotonicNowMs, resolveAcademicYear } from './_db.js';
 import type {
   ApiErrorResponse,
   ApiRequest,
   ApiResponse,
   IdempotentResult,
-  Member,
   RewardRule,
   ViolationRecord,
   ViolationRule,
-  ViolationStatus,
   YearArchive,
   YearArchiveTicket
 } from '../types/index.js';
@@ -102,7 +101,7 @@ export const OFFICIAL_REWARDS: readonly RewardRule[] = [
   { id: 'N03', group: 'Pembinaan (>75 pt)', title: 'Menunjukkan catatan pelajaran lengkap tepat waktu (khusus poin > 75)', points: 30, minPoints: 76 }
 ] as const;
 
-const ARCHIVE_TICKET_TTL = 30 * 60;
+const ARCHIVE_TICKET_TTL_MS = 30 * 60 * 1000;
 
 type SubmitViolationOutcome = { ok: true; violation: ViolationRecord } | ApiErrorResponse;
 type AddRewardOutcome = { ok: true; nextPoints: number } | ApiErrorResponse;
@@ -110,13 +109,12 @@ type AddRewardOutcome = { ok: true; nextPoints: number } | ApiErrorResponse;
 export default async function handler(req: ApiRequest, res: ApiResponse): Promise<unknown> {
   try {
     if (req.method === 'GET') {
-      // ARSIP TUTUP TAHUN AJARAN (wajib diunduh sebelum reset poin)
       if (queryStr(req.query?.export) === 'archive') {
         const sess = await requireRole(req, res, ['super_admin']);
         if (!sess) return;
-        const [membersMap, violations] = await Promise.all([
-          db.getAll<Member>('members'),
-          db.getLogs<ViolationRecord>('violations', 1000)
+        const [membersList, violations] = await Promise.all([
+          dataStore.members.list({ limit: 5000 }),
+          dataStore.violations.list({ limit: 1000 })
         ]);
         const archiveId = genId(12);
         const now = getWibNow();
@@ -127,7 +125,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
           schoolName: SCHOOL_NAME,
           createdAt: now.full,
           createdBy: `${sess.fullName} (${sess.id})`,
-          members: Object.values(membersMap).map(({ pinHash: _pinHash, ...m }) => ({
+          members: membersList.map(({ pinHash: _pinHash, ...m }) => ({
             ...m,
             nisn: String(m.nisn),
             points: Number(m.points || 0)
@@ -139,7 +137,11 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
           createdAt: now.full,
           members: archive.members.length
         };
-        await db.set<YearArchiveTicket>(`year_archive_ticket:${archiveId}`, ticket, ARCHIVE_TICKET_TTL);
+        await dataStore.appConfig.set<YearArchiveTicket>(
+          `year_archive_ticket:${archiveId}`,
+          ticket,
+          Date.now() + ARCHIVE_TICKET_TTL_MS
+        );
         await writeAudit(
           sess,
           'EXPORT_YEAR_ARCHIVE',
@@ -153,14 +155,18 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
       const sess = await requireRole(req, res, ['super_admin', 'tatib', 'viewer', 'user']);
       if (!sess) return;
 
-      const violations = await db.getLogs<ViolationRecord>('violations', 500);
       const config = await getConfig();
 
       if (sess.role === 'user') {
-        const mine = violations.filter(v => String(v.nisn) === String(sess.id) && v.status === 'approved');
+        const mine = await dataStore.violations.list({
+          nisn: sess.id,
+          status: 'approved',
+          limit: 500
+        });
         return res.status(200).json({ violations: mine, sanctions: config.sanctions, maxPoints: MAX_POINTS });
       }
 
+      const violations = await dataStore.violations.list({ limit: 500 });
       return res.status(200).json({
         rules: OFFICIAL_RULES,
         rewards: OFFICIAL_REWARDS,
@@ -193,34 +199,40 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
               body: { ok: false, code: 'VALIDATION_ERROR', error: 'Siswa dan pelanggaran wajib diisi' }
             };
           }
-          const member = await db.getItem<Member>('members', nisn);
-          if (!member) {
+          if (!/^\d{1,18}$/.test(nisn)) {
             return { status: 404, body: { ok: false, code: 'NOT_FOUND', error: 'Siswa tidak ditemukan' } };
           }
 
-          const autoApprove = sess.role === 'super_admin' || sess.role === 'root_admin';
-          const entry: ViolationRecord = {
-            id: genId(8),
-            type: 'violation',
-            nisn,
-            name: member.name,
-            kelas: member.kelas || '',
-            ruleTitle,
-            points,
-            notes,
-            status: autoApprove ? 'approved' : 'pending',
-            submittedBy: sess.fullName,
-            reviewedBy: autoApprove ? sess.fullName : '',
-            createdAt: getWibNow().full
-          };
+          return dataStore.transaction(async (tx) => {
+            const member = await tx.members.getByNisn(nisn);
+            if (!member) {
+              return { status: 404, body: { ok: false, code: 'NOT_FOUND', error: 'Siswa tidak ditemukan' } };
+            }
 
-          const tasks: Array<Promise<unknown>> = [db.pushLog<ViolationRecord>('violations', entry, 1000)];
-          if (autoApprove) {
-            const nextPoints = Math.min(MAX_POINTS, Number(member.points || 0) + points);
-            tasks.push(db.setItem<Member>('members', nisn, { ...member, points: nextPoints }));
-          }
-          await Promise.all(tasks);
-          return { status: 200, body: { ok: true, violation: entry } };
+            const autoApprove = sess.role === 'super_admin' || sess.role === 'root_admin';
+            const nowMs = monotonicNowMs();
+            const entry = await tx.violations.create({
+              id: genId(8),
+              type: 'violation',
+              nisn,
+              academicYear: resolveAcademicYear({ nowMs }),
+              name: member.name,
+              kelas: member.kelas || '',
+              ruleTitle,
+              points,
+              notes,
+              status: autoApprove ? 'approved' : 'pending',
+              submittedBy: sess.fullName,
+              reviewedBy: autoApprove ? sess.fullName : '',
+              reviewedAt: autoApprove ? nowMs : null,
+              createdAt: nowMs
+            });
+
+            if (autoApprove) {
+              await tx.members.adjustPointsAtomically(nisn, points, MAX_POINTS);
+            }
+            return { status: 200, body: { ok: true, violation: entry } };
+          });
         }
       );
       return res.status(out.status).json(out.body);
@@ -244,77 +256,80 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
               body: { ok: false, code: 'VALIDATION_ERROR', error: 'Jenis penghargaan tidak valid' }
             };
           }
-
-          const member = nisn ? await db.getItem<Member>('members', nisn) : null;
-          if (!member) {
+          if (!nisn || !/^\d{1,18}$/.test(nisn)) {
             return { status: 404, body: { ok: false, code: 'NOT_FOUND', error: 'Siswa tidak ditemukan' } };
           }
 
-          const currentPts = Number(member.points || 0);
-          if (reward.minPoints > 0 && currentPts < reward.minPoints) {
-            return {
-              status: 400,
-              body: {
-                ok: false,
-                code: 'REWARD_NOT_ELIGIBLE',
-                error: `Pengurangan ini hanya untuk siswa dengan poin di atas 75 (poin saat ini: ${currentPts}).`
-              }
-            };
-          }
+          return dataStore.transaction(async (tx) => {
+            const member = await tx.members.getByNisn(nisn);
+            if (!member) {
+              return { status: 404, body: { ok: false, code: 'NOT_FOUND', error: 'Siswa tidak ditemukan' } };
+            }
 
-          const nextPoints = Math.max(0, currentPts - reward.points);
-          const entry: ViolationRecord = {
-            id: genId(8),
-            type: 'reward',
-            nisn,
-            name: member.name,
-            kelas: member.kelas || '',
-            ruleTitle: `[PENGHARGAAN] ${reward.title}`,
-            points: -reward.points,
-            notes,
-            status: 'approved',
-            submittedBy: sess.fullName,
-            reviewedBy: sess.fullName,
-            createdAt: getWibNow().full
-          };
+            const currentPts = Number(member.points || 0);
+            if (reward.minPoints > 0 && currentPts < reward.minPoints) {
+              return {
+                status: 400,
+                body: {
+                  ok: false,
+                  code: 'REWARD_NOT_ELIGIBLE',
+                  error: `Pengurangan ini hanya untuk siswa dengan poin di atas 75 (poin saat ini: ${currentPts}).`
+                }
+              };
+            }
 
-          await Promise.all([
-            db.setItem<Member>('members', nisn, { ...member, points: nextPoints }),
-            db.pushLog<ViolationRecord>('violations', entry, 1000)
-          ]);
-          return { status: 200, body: { ok: true, nextPoints } };
+            const nowMs = monotonicNowMs();
+            const nextPoints =
+              (await tx.members.adjustPointsAtomically(nisn, -reward.points, MAX_POINTS)) ?? 0;
+
+            await tx.violations.create({
+              id: genId(8),
+              type: 'reward',
+              nisn,
+              academicYear: resolveAcademicYear({ nowMs }),
+              name: member.name,
+              kelas: member.kelas || '',
+              ruleTitle: `[PENGHARGAAN] ${reward.title}`,
+              points: -reward.points,
+              notes,
+              status: 'approved',
+              submittedBy: sess.fullName,
+              reviewedBy: sess.fullName,
+              reviewedAt: nowMs,
+              createdAt: nowMs
+            });
+
+            return { status: 200, body: { ok: true, nextPoints } };
+          });
         }
       );
       return res.status(out.status).json(out.body);
     }
 
-    // 3. ACC / TOLAK PENGAJUAN TATIB
+    // 3. ACC / TOLAK PENGAJUAN TATIB (ATOMIK DALAM TRANSAKSI SQL)
     if (action === 'review') {
       const sess = await requireRole(req, res, ['super_admin']);
       if (!sess) return;
 
       const id = cleanStr(body.id, 40);
-      const decision: ViolationStatus = body.decision === 'approved' ? 'approved' : 'rejected';
+      const decision: 'approved' | 'rejected' = body.decision === 'approved' ? 'approved' : 'rejected';
+      if (!id) return sendError(res, 404, 'NOT_FOUND', 'Data tidak ditemukan');
 
-      const list = await db.getLogs<ViolationRecord>('violations', 1000);
-      const idx = list.findIndex(v => v.id === id);
-      const target = idx >= 0 ? list[idx] : undefined;
-      if (!id || !target) return sendError(res, 404, 'NOT_FOUND', 'Data tidak ditemukan');
-
-      if (target.status !== 'pending') {
-        return sendError(res, 409, 'ALREADY_REVIEWED', 'Sudah ditinjau sebelumnya');
-      }
-
-      list[idx] = { ...target, status: decision, reviewedBy: sess.fullName, reviewedAt: getWibNow().full };
-      await db.replaceLogs<ViolationRecord>('violations', list);
-
-      if (decision === 'approved') {
-        const member = await db.getItem<Member>('members', target.nisn);
-        if (member) {
-          const nextPoints = Math.min(MAX_POINTS, Math.max(0, Number(member.points || 0) + Number(target.points || 0)));
-          await db.setItem<Member>('members', target.nisn, { ...member, points: nextPoints });
+      await dataStore.transaction(async (tx) => {
+        const resReview = await tx.violations.reviewAtomically(
+          id,
+          decision,
+          sess.fullName,
+          monotonicNowMs(),
+          MAX_POINTS
+        );
+        if (!resReview.updated) {
+          const exists = await tx.violations.getById(id);
+          if (!exists) throw new HttpError(404, 'NOT_FOUND', 'Data tidak ditemukan');
+          throw new HttpError(409, 'ALREADY_REVIEWED', 'Sudah ditinjau sebelumnya');
         }
-      }
+      });
+
       return res.status(200).json({ ok: true });
     }
 
@@ -324,8 +339,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
       if (!sess) return;
 
       const archiveId = cleanStr(body.archiveId, 40);
-      const ticket = archiveId ? await db.get<YearArchiveTicket>(`year_archive_ticket:${archiveId}`) : null;
-      if (!ticket) {
+      if (!archiveId) {
         return sendError(
           res,
           412,
@@ -334,14 +348,20 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         );
       }
 
-      const map = await db.getAll<Member>('members');
-      const updatedBatch: Record<string, Member> = {};
-      for (const [nisn, m] of Object.entries(map)) {
-        updatedBatch[nisn] = { ...m, points: 0 };
-      }
-      if (Object.keys(updatedBatch).length > 0) await db.setItems<Member>('members', updatedBatch);
-      await db.del(`year_archive_ticket:${archiveId}`);
-      const resetCount = Object.keys(updatedBatch).length;
+      const resetCount = await dataStore.transaction(async (tx) => {
+        const ticket = await tx.appConfig.get<YearArchiveTicket>(`year_archive_ticket:${archiveId}`);
+        if (!ticket) {
+          throw new HttpError(
+            412,
+            'ARCHIVE_REQUIRED',
+            'Unduh arsip tahun ajaran terlebih dahulu (GET /api/violations?export=archive).'
+          );
+        }
+        const count = await tx.members.resetAllPoints();
+        await tx.appConfig.delete(`year_archive_ticket:${archiveId}`);
+        return count;
+      });
+
       await writeAudit(sess, 'RESET_YEAR_POINTS', archiveId, `${resetCount} anggota direset ke 0`);
       return res.status(200).json({ ok: true, resetCount, archiveId });
     }

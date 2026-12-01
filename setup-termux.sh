@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Auto-Setup & Startup Kesiswaan-SMADA v3.0 (TS + Vite React + Auto-Fallback)
+# Auto-Setup & Startup Kesiswaan-SMADA v4.0 (TS + Vite React + Auto-Fallback)
 # Penggunaan:
 #   bash setup-termux.sh             -> mode interaktif lengkap
 #   bash setup-termux.sh --no-start  -> install + build saja (untuk PM2 / systemd / VPS)
@@ -17,7 +17,7 @@ unset ESBUILD_BINARY_PATH 2>/dev/null || true
 export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--max-old-space-size=2048"
 
 echo "==========================================================="
-echo "  AUTO-SETUP KESISWAAN-SMADA v3.0 (TERMUX / LINUX / AUTO)  "
+echo "  AUTO-SETUP KESISWAAN-SMADA v4.0 (TERMUX / LINUX / AUTO)  "
 echo "==========================================================="
 
 # 1. CEK & INSTALL DEPENDENSI
@@ -66,8 +66,8 @@ fi
 NODE_VER="$(node --version)"
 NODE_MAJOR="$(printf '%s' "$NODE_VER" | sed 's/^v//' | cut -d. -f1)"
 echo "[i] Node.js: $NODE_VER | npm: $(npm --version)"
-if [ "$NODE_MAJOR" -lt 18 ]; then
-  echo "[!] Versi Node.js minimal adalah v18.17 (terdeteksi $NODE_VER)."
+if [ "$NODE_MAJOR" -lt 22 ]; then
+  echo "[!] Versi Node.js minimal adalah v22.5+ (untuk built-in node:sqlite tanpa kompilasi native; terdeteksi $NODE_VER)."
   exit 1
 fi
 
@@ -175,7 +175,7 @@ fix_esbuild_termux() {
 }
 
 safe_build() {
-  local log_file="/tmp/smada_build.log"
+  local log_file="/sdcard/smada_build.log"
   unset ESBUILD_BINARY_PATH 2>/dev/null || true
 
   echo "[*] Menjalankan npm run build..."
@@ -231,9 +231,12 @@ safe_build() {
   return 1
 }
 
-# 3. DEPENDENSI PROJECT, .env.local & BUILD
+# 3. DEPENDENSI PROJECT, .env.local, SQLITE DATA DIR, MIGRASI & BUILD
 echo ""
-echo "--- [3/4] Dependensi Project, .env & Build ---"
+echo "--- [3/4] Dependensi Project, .env, Database SQLite & Build ---"
+
+mkdir -p data
+chmod 750 data 2>/dev/null || true
 
 if [ ! -f ".env.local" ] && [ ! -f ".env" ]; then
   ENV_SRC=""
@@ -241,7 +244,8 @@ if [ ! -f ".env.local" ] && [ ! -f ".env" ]; then
   [ -z "$ENV_SRC" ] && [ -f ".env.example.example" ] && ENV_SRC=".env.example.example"
   if [ -n "$ENV_SRC" ]; then
     cp "$ENV_SRC" ".env.local"
-    echo "[!] .env.local dibuat dari $ENV_SRC - silakan isi kredensial Redis & ADMIN_PASS."
+    echo "[!] .env.local dibuat dari $ENV_SRC (default DB_DRIVER=sqlite lokal, REDIS_ENABLED=false)."
+    echo "    Silakan ganti ADMIN_PASS & DEVICE_KEY sebelum digunakan di jaringan sekolah."
     if [ "$NO_START" -eq 0 ] && command -v nano >/dev/null 2>&1; then
       read -r -p "Edit .env.local sekarang? (y/N): " do_env
       [[ "$do_env" =~ ^[Yy]$ ]] && nano .env.local
@@ -252,8 +256,10 @@ fi
 if [ "$NO_START" -eq 1 ]; then
   safe_npm_install "."
   [ -f "frontend/package.json" ] && safe_npm_install "frontend"
+  echo "[*] Menjalankan migrasi database (npm run db:migrate)..."
+  npm run db:migrate || echo "[!] Migrasi gagal — periksa konfigurasi DB_DRIVER / DATABASE_URL di .env.local."
   safe_build
-  echo "[OK] Setup & build selesai. Jalankan server dengan: npm start"
+  echo "[OK] Setup, migrasi & build selesai. Jalankan server dengan: npm start"
   exit 0
 fi
 
@@ -321,7 +327,7 @@ git config --global credential.helper store 2>/dev/null || true
 [ -n "${GIT_EMAIL:-}" ] && git config --global user.email "$GIT_EMAIL"
 
 if [ ! -f ".gitignore" ]; then
-  printf "node_modules/\nfrontend/node_modules/\ndist/\n.env\n.env.local\n.vercel/\n.gup.conf\n.gup.json\n*.zip\n" > .gitignore
+  printf "node_modules/\nfrontend/node_modules/\ndist/\n.cache/\ncoverage/\ntmp/\ndata/\n*.db\n*.db-wal\n*.db-shm\n*.sqlite\n*.sqlite3\n*.sqlite-wal\n*.sqlite-shm\n.env\n.env.local\n.env.*.local\n.vercel/\n.netlify/\n.gup.conf\n.gup.json\n*.zip\n*.rar\n*.7z\n*.tar.gz\n*.tgz\n.DS_Store\nThumbs.db\n*.log\n" > .gitignore
 fi
 
 if [ ! -d ".git" ] || ! git remote get-url origin >/dev/null 2>&1; then
@@ -334,7 +340,7 @@ if [ ! -d ".git" ] || ! git remote get-url origin >/dev/null 2>&1; then
   git commit -m "${1:-Initial commit}" || true
   git push -u origin "$BRANCH" || git push -u origin "$BRANCH" --force
 else
-  git rm -r --cached node_modules frontend/node_modules dist .env.local .vercel .gup.conf .gup.json 2>/dev/null || true
+  git rm -r --cached node_modules frontend/node_modules dist data .env .env.local .vercel .netlify .gup.conf .gup.json 2>/dev/null || true
   MSG="${1:-}"
   if [ -z "$MSG" ]; then
     read -r -p "Pesan commit [Enter = ${DEFAULT_MSG:-Update}]: " MSG
@@ -353,30 +359,261 @@ GUP_BIN
   echo "[OK] Perintah 'gup' terpasang di $BIN_DIR/gup!"
 }
 
+# 5. FUNGSI ARSIP PROJECT BERSIH (.zip)
+is_dir_writable() {
+  local dir_path="$1"
+  [ -d "$dir_path" ] || return 1
+  local probe_file="${dir_path%/}/.smada_write_test_$$"
+  if touch "$probe_file" 2>/dev/null; then
+    rm -f "$probe_file" 2>/dev/null || true
+    return 0
+  fi
+  return 1
+}
+
+archive_project() {
+  local abs_project_dir parent_dir proj_name app_ver timestamp base_name
+  abs_project_dir="$(cd "$PROJECT_DIR" && pwd)"
+  parent_dir="$(dirname "$abs_project_dir")"
+  proj_name="$(basename "$abs_project_dir")"
+
+  app_ver=""
+  if [ -f "$abs_project_dir/package.json" ] && command -v node >/dev/null 2>&1; then
+    app_ver="$(node -e "try{const v=String(require(process.argv[1]).version||'').trim();console.log(v.replace(/\.0$/,''));}catch{}" "$abs_project_dir/package.json" 2>/dev/null || true)"
+  fi
+  if [ -z "$app_ver" ] && [ -f "$abs_project_dir/package.json" ]; then
+    app_ver="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$abs_project_dir/package.json" | head -n 1 | sed 's/\.0$//' || true)"
+  fi
+  app_ver="${app_ver:-4.0}"
+
+  timestamp="$(date +%Y%m%d-%H%M)"
+  base_name="kesiswaan-smada-v${app_ver}-${timestamp}"
+
+  local sdcard_ok=0
+  if is_dir_writable "/sdcard"; then
+    sdcard_ok=1
+  fi
+
+  echo ""
+  echo "=== Arsipkan Project Bersih (.zip) ==="
+  echo "Nama arsip : ${base_name}.zip"
+  echo "Root folder: ${proj_name}/"
+  echo ""
+  echo "Pilih lokasi simpan arsip:"
+  if [ "$sdcard_ok" -eq 1 ]; then
+    echo "  1) Root (/sdcard)"
+  else
+    echo "  1) Root (/sdcard tidak dapat ditulis -> fallback ke $HOME)"
+  fi
+  echo "  2) Folder yang sama ($abs_project_dir)"
+  echo "  3) Custom folder (masukkan path manual)"
+  echo "  0) Batal"
+  read -r -p "Pilihan [1/2/3/0]: " loc_opt
+
+  local out_dir=""
+  case "$loc_opt" in
+    1)
+      if [ "$sdcard_ok" -eq 1 ]; then
+        out_dir="/sdcard"
+      else
+        echo "[i] /sdcard belum dapat diakses (jalankan termux-setup-storage jika perlu). Fallback otomatis ke: $HOME"
+        out_dir="$HOME"
+      fi
+      ;;
+    2)
+      out_dir="$abs_project_dir"
+      ;;
+    3)
+      read -r -p "Masukkan path folder tujuan: " custom_dir
+      custom_dir="$(printf '%s' "$custom_dir" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+      custom_dir="${custom_dir#\"}"
+      custom_dir="${custom_dir%\"}"
+      custom_dir="${custom_dir#\'}"
+      custom_dir="${custom_dir%\'}"
+      if [ -z "$custom_dir" ]; then
+        echo "[!] Path folder tujuan tidak boleh kosong."
+        return 1
+      fi
+      case "$custom_dir" in
+        "~") custom_dir="$HOME" ;;
+        "~/"*) custom_dir="$HOME/${custom_dir#~/}" ;;
+      esac
+      if [ ! -d "$custom_dir" ]; then
+        if ! mkdir -p "$custom_dir" 2>/dev/null; then
+          echo "[!] Gagal membuat folder tujuan: $custom_dir"
+          return 1
+        fi
+      fi
+      out_dir="$(cd "$custom_dir" && pwd)"
+      ;;
+    0)
+      echo "[i] Pengarsipan dibatalkan."
+      return 0
+      ;;
+    *)
+      echo "[!] Pilihan lokasi tidak valid."
+      return 1
+      ;;
+  esac
+
+  if ! is_dir_writable "$out_dir"; then
+    echo "[!] Folder tujuan tidak memiliki izin tulis: $out_dir"
+    return 1
+  fi
+
+  # Pastikan dependensi zip tersedia (tawarkan install otomatis, lalu fallback ke 7z atau tar)
+  if ! command -v zip >/dev/null 2>&1; then
+    read -r -p "[!] 'zip' belum terpasang. Install otomatis sekarang? (Y/n): " ans_zip
+    if [[ ! "$ans_zip" =~ ^[Nn]$ ]]; then
+      install_pkg "zip" "zip" "zip" || echo "[!] Gagal install zip, mencoba jalur fallback..."
+    fi
+  fi
+
+  local out_file=""
+  local archive_tool=""
+  if command -v zip >/dev/null 2>&1; then
+    archive_tool="zip"
+    out_file="${out_dir%/}/${base_name}.zip"
+  elif command -v 7z >/dev/null 2>&1; then
+    archive_tool="7z"
+    out_file="${out_dir%/}/${base_name}.zip"
+    echo "[i] 'zip' tidak tersedia. Menggunakan fallback: 7z a -tzip"
+  elif command -v tar >/dev/null 2>&1; then
+    archive_tool="tar"
+    out_file="${out_dir%/}/${base_name}.tar.gz"
+    echo "[i] 'zip' dan '7z' tidak tersedia. Menggunakan fallback terakhir: tar -czf (.tar.gz)"
+  else
+    echo "[!] Tidak ada tool arsip (zip, 7z, atau tar) yang tersedia."
+    return 1
+  fi
+
+  rm -f "$out_file" 2>/dev/null || true
+  echo "[*] Membuat arsip bersih ke: $out_file ..."
+
+  local archive_ok=0
+  case "$archive_tool" in
+    zip)
+      if (
+        cd "$parent_dir" && zip -r -q "$out_file" "$proj_name" \
+          -x "$proj_name/node_modules" "$proj_name/node_modules/*" "*/node_modules" "*/node_modules/*" \
+          -x "$proj_name/dist" "$proj_name/dist/*" "*/dist" "*/dist/*" \
+          -x "$proj_name/data" "$proj_name/data/*" "*/data" "*/data/*" \
+          -x "$proj_name/.git" "$proj_name/.git/*" "*/.git" "*/.git/*" \
+          -x "$proj_name/.vercel" "$proj_name/.vercel/*" "*/.vercel" "*/.vercel/*" \
+          -x "$proj_name/.netlify" "$proj_name/.netlify/*" "*/.netlify" "*/.netlify/*" \
+          -x "$proj_name/.cache" "$proj_name/.cache/*" "*/.cache" "*/.cache/*" \
+          -x "$proj_name/coverage" "$proj_name/coverage/*" "*/coverage" "*/coverage/*" \
+          -x "$proj_name/tmp" "$proj_name/tmp/*" "*/tmp" "*/tmp/*" \
+          -x "*.db" "*.db-wal" "*.db-shm" "*.sqlite" "*.sqlite3" "*.sqlite-wal" "*.sqlite-shm" \
+          -x "$proj_name/.env" "*/.env" \
+          -x "$proj_name/.env.local" "*/.env.local" \
+          -x "$proj_name/.env.*.local" "*/.env.*.local" \
+          -x "$proj_name/.gup.conf" "*/.gup.conf" \
+          -x "$proj_name/.gup.json" "*/.gup.json" \
+          -x "*.zip" "*.rar" "*.7z" "*.tar.gz" "*.tgz" \
+          -x ".DS_Store" "*/.DS_Store" "Thumbs.db" "*/Thumbs.db" "*.log"
+      ); then
+        archive_ok=1
+      fi
+      ;;
+    7z)
+      if (
+        cd "$parent_dir" && 7z a -tzip "$out_file" "$proj_name" \
+          -xr'!node_modules' -xr'!dist' -xr'!data' -xr'!.git' -xr'!.vercel' -xr'!.netlify' \
+          -xr'!.cache' -xr'!coverage' -xr'!tmp' \
+          -xr'!*.db' -xr'!*.db-wal' -xr'!*.db-shm' -xr'!*.sqlite' -xr'!*.sqlite3' -xr'!*.sqlite-wal' -xr'!*.sqlite-shm' \
+          -xr'!.env' -xr'!.env.local' -xr'!.env.*.local' -xr'!.gup.conf' -xr'!.gup.json' \
+          -xr'!*.zip' -xr'!*.rar' -xr'!*.7z' -xr'!*.tar.gz' -xr'!*.tgz' \
+          -xr'!.DS_Store' -xr'!Thumbs.db' -xr'!*.log' >/dev/null
+      ); then
+        archive_ok=1
+      fi
+      ;;
+    tar)
+      if (
+        cd "$parent_dir" && tar -czf "$out_file" \
+          --exclude='node_modules' --exclude='dist' --exclude='data' \
+          --exclude='.git' --exclude='.vercel' --exclude='.netlify' \
+          --exclude='.cache' --exclude='coverage' --exclude='tmp' \
+          --exclude='*.db' --exclude='*.db-wal' --exclude='*.db-shm' \
+          --exclude='*.sqlite' --exclude='*.sqlite3' --exclude='*.sqlite-wal' --exclude='*.sqlite-shm' \
+          --exclude='.env' --exclude='.env.local' --exclude='.env.*.local' \
+          --exclude='.gup.conf' --exclude='.gup.json' \
+          --exclude='*.zip' --exclude='*.rar' --exclude='*.7z' --exclude='*.tar.gz' --exclude='*.tgz' \
+          --exclude='.DS_Store' --exclude='Thumbs.db' --exclude='*.log' \
+          "$proj_name"
+      ); then
+        archive_ok=1
+      fi
+      ;;
+  esac
+
+  if [ "$archive_ok" -ne 1 ] || [ ! -f "$out_file" ]; then
+    rm -f "$out_file" 2>/dev/null || true
+    echo "[!] Gagal membuat arsip proyek."
+    return 1
+  fi
+
+  echo "[OK] Arsip berhasil dibuat:"
+  ls -lh "$out_file"
+
+  # Verifikasi otomatis isi arsip
+  local list_output=""
+  if [ "$archive_tool" = "tar" ]; then
+    list_output="$(tar -tzf "$out_file" 2>/dev/null || true)"
+  elif command -v zipinfo >/dev/null 2>&1; then
+    list_output="$(zipinfo -1 "$out_file" 2>/dev/null || true)"
+  elif command -v unzip >/dev/null 2>&1; then
+    list_output="$(unzip -Z1 "$out_file" 2>/dev/null || unzip -l "$out_file" 2>/dev/null | awk 'NR>3 {lines[NR]=$0} END {for (i=4; i<=NR-2; i++) {sub(/^[[:space:]]*[0-9]+[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+/, "", lines[i]); if (lines[i] != "") print lines[i]}}' || true)"
+  elif command -v 7z >/dev/null 2>&1; then
+    list_output="$(7z l -slt "$out_file" 2>/dev/null | sed -n 's/^Path = //p' | tail -n +2 || true)"
+  fi
+
+  if [ -n "$list_output" ]; then
+    local total_entries forbidden_hits forbidden_regex
+    total_entries="$(printf '%s\n' "$list_output" | grep -cv '/$' || true)"
+    forbidden_regex='(^|/)(node_modules|dist|data|\.git|\.vercel|\.netlify|\.cache|coverage|tmp)(/|$)|(^|/)(\.env|\.env\.local|\.env\.[^/]+\.local|\.gup\.conf|\.gup\.json|\.DS_Store|Thumbs\.db)$|\.(db|db-wal|db-shm|sqlite|sqlite3|sqlite-wal|sqlite-shm|zip|rar|7z|tar\.gz|tgz|log)$'
+    forbidden_hits="$(printf '%s\n' "$list_output" | grep -E "$forbidden_regex" || true)"
+    if [ -n "$forbidden_hits" ]; then
+      echo "[!] PERINGATAN: Ditemukan entri terlarang di dalam arsip:"
+      printf '%s\n' "$forbidden_hits" | head -n 20
+      return 1
+    else
+      echo "[OK] Verifikasi isi arsip bersih (${total_entries} file, 0 file/folder terlarang)."
+    fi
+  else
+    echo "[i] Verifikasi daftar isi dilewati (zipinfo/unzip tidak tersedia)."
+  fi
+}
+
 # MENU INTERAKTIF UTAMA (Anti-Exit saat sub-command error)
 while true; do
   echo ""
-  echo "--- [4/4] Menu Kontrol Project (v3.0 TS + Vite React) ---"
+  echo "--- [4/4] Menu Kontrol Project (v4.0 TS + Vite React) ---"
   echo "  1) Mode Development (Backend + Vite HMR: npm run dev)"
   echo "  2) Build Penuh (Auto-Fallback) & Jalankan Produksi"
   echo "  3) Build Backend Saja & Jalankan (cepat jika cuma edit api/*.ts)"
   echo "  4) Jalankan Server Produksi Langsung (npm start)"
   echo "  5) Typecheck (Backend + Frontend) & Automated Tests"
   echo "  6) Edit Konfigurasi (.env.local)"
-  echo "  7) Setup / Konfigurasi GitHub Uploader (gup)"
-  echo "  8) Push Update ke GitHub Sekarang (gup)"
+  echo "  7) Jalankan Migrasi Database (npm run db:migrate)"
+  echo "  8) Setup / Konfigurasi GitHub Uploader (gup)"
+  echo "  9) Push Update ke GitHub Sekarang (gup)"
+  echo " 10) Arsipkan Project (.zip bersih)"
   echo "  0) Keluar"
-  read -r -p "Pilih menu [0-8]: " menu
+  read -r -p "Pilih menu [0-10]: " menu
 
   case "$menu" in
     1) npm run dev || echo "[!] Mode dev berhenti." ;;
-    2) safe_build && (npm start || true) ;;
+    2) npm run db:migrate && safe_build && (npm start || true) ;;
     3) (npm run build:backend && npm start) || echo "[!] Gagal build/start backend." ;;
     4) npm start || echo "[!] Server berhenti." ;;
     5) (npm run typecheck && npm run typecheck:frontend && npm test) || echo "[!] Ada test/typecheck yang gagal." ;;
     6) nano .env.local || vi .env.local ;;
-    7) setup_gup ;;
-    8) command -v gup >/dev/null 2>&1 && (gup || true) || echo "[!] Jalankan menu 7 dulu untuk setup gup." ;;
+    7) npm run db:migrate || echo "[!] Migrasi database gagal." ;;
+    8) setup_gup ;;
+    9) command -v gup >/dev/null 2>&1 && (gup || true) || echo "[!] Jalankan menu 8 dulu untuk setup gup." ;;
+    10) archive_project || echo "[!] Pengarsipan tidak selesai." ;;
     0) echo "Selesai."; exit 0 ;;
     *) echo "Pilihan tidak valid." ;;
   esac

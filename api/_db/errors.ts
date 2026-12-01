@@ -1,45 +1,55 @@
 export class DatabaseError extends Error {
   public readonly code: string;
-  public readonly provider?: string;
+  public readonly driver?: string;
 
-  constructor(code: string, message: string, provider?: string, options?: ErrorOptions) {
+  constructor(code: string, message: string, driver?: string, options?: ErrorOptions) {
     super(message, options);
     this.name = 'DatabaseError';
     this.code = code;
-    this.provider = provider;
+    this.driver = driver;
   }
 }
 
 export class DatabaseConfigError extends DatabaseError {
-  constructor(message: string, provider?: string) {
-    super('DB_CONFIG_ERROR', message, provider);
+  constructor(message: string, driver?: string) {
+    super('DB_CONFIG_ERROR', message, driver);
     this.name = 'DatabaseConfigError';
   }
 }
 
-export class UnsupportedProviderError extends DatabaseError {
-  public readonly planned: boolean;
-
-  constructor(provider: string, planned = false) {
-    const msg = planned
-      ? `Database provider "${provider}" telah dipersiapkan secara arsitektural namun adapternya belum diimplementasikan. Gunakan DB_PROVIDER=redis untuk produksi atau DB_PROVIDER=memory untuk pengujian.`
-      : `Database provider "${provider}" tidak dikenali. Provider yang valid: redis, memory (planned: mysql, postgres, mongodb, sqlite).`;
-    super('DB_UNSUPPORTED_PROVIDER', msg, provider);
-    this.name = 'UnsupportedProviderError';
-    this.planned = planned;
+export class UnsupportedDriverError extends DatabaseError {
+  constructor(driver: string) {
+    super(
+      'DB_UNSUPPORTED_DRIVER',
+      `Database driver "${driver}" tidak didukung. Driver SQL yang valid: postgres, sqlite.`,
+      driver
+    );
+    this.name = 'UnsupportedDriverError';
   }
 }
 
-export class UnsupportedOperationError extends DatabaseError {
-  public readonly operation: string;
-
-  constructor(provider: string, operation: string) {
-    super(
-      'DB_UNSUPPORTED_OPERATION',
-      `Operasi "${operation}" tidak didukung oleh database provider "${provider}".`,
-      provider
-    );
-    this.name = 'UnsupportedOperationError';
-    this.operation = operation;
+export class UniqueConstraintError extends DatabaseError {
+  constructor(message: string, driver?: string, options?: ErrorOptions) {
+    super('DB_UNIQUE_VIOLATION', message, driver, options);
+    this.name = 'UniqueConstraintError';
   }
+}
+
+export function isUniqueViolationError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const rec = err as { code?: unknown; errcode?: unknown; message?: unknown; cause?: unknown };
+  const code = String(rec.code ?? '');
+  const msg = String(rec.message ?? '');
+  if (
+    code === '23505' ||
+    code === 'SQLITE_CONSTRAINT_UNIQUE' ||
+    code === 'SQLITE_CONSTRAINT_PRIMARYKEY' ||
+    /UNIQUE constraint failed|duplicate key value violates unique constraint/i.test(msg)
+  ) {
+    return true;
+  }
+  if (rec.cause && rec.cause !== err) {
+    return isUniqueViolationError(rec.cause);
+  }
+  return false;
 }

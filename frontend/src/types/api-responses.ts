@@ -128,7 +128,7 @@ export interface StudentReportsResponse {
 }
 
 export interface InitUploadResponse {
-  provider: 'vercel' | 'gdrive';
+  provider: 'vercel' | 'supabase' | 'gdrive';
   uploadUrl?: string;
 }
 

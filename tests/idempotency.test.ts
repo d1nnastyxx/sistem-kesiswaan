@@ -1,10 +1,10 @@
-import { call, resetDb, sessionFor, addMember, db, DEVICE_KEY } from './_helpers.js';
+import { call, resetDb, sessionFor, addMember, dataStore, DEVICE_KEY } from './_helpers.js';
 import { test, beforeEach, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import attendance from '../api/attendance.js';
 import violations from '../api/violations.js';
 import reports from '../api/reports.js';
-import type { Member, TapResponse, ViolationRecord } from '../types/index.js';
+import type { TapResponse, ViolationRecord } from '../types/index.js';
 
 beforeEach(resetDb);
 const dev = { 'x-device-key': DEVICE_KEY };
@@ -17,9 +17,9 @@ describe('Anti-duplikat txId', () => {
     const b = await call<TapResponse>(attendance, { method: 'POST', headers: dev, body });
     assert.equal(a.body.status, 'OK');
     assert.deepEqual(b.body, a.body, 'respons kedua harus identik (dari cache)');
-    assert.equal((await db.getItem<Member>('members', '0081234567'))?.points, 10, 'poin terlambat hanya sekali');
-    assert.equal((await db.getLogs('violations')).length, 1);
-    assert.equal((await db.getLogs('att_user:0081234567')).length, 1);
+    assert.equal((await dataStore.members.getByNisn('0081234567'))?.points, 10, 'poin terlambat hanya sekali');
+    assert.equal((await dataStore.violations.list()).length, 1);
+    assert.equal((await dataStore.attendance.getStudentHistory('0081234567')).length, 1);
   });
 
   test('attendance.ts: request paralel dengan txId sama tetap diproses sekali', async () => {
@@ -27,8 +27,8 @@ describe('Anti-duplikat txId', () => {
     const body = { action: 'tap', uid: 'AABBCCDD', txId: 'esp-par-1', offlineTime: '2026-11-28 07:30:00' };
     const out = await Promise.all([1, 2, 3].map(() => call(attendance, { method: 'POST', headers: dev, body })));
     assert.ok(out.every(r => r.statusCode === 200));
-    assert.equal((await db.getLogs('violations')).length, 1);
-    assert.equal((await db.getItem<Member>('members', '0081234567'))?.points, 10);
+    assert.equal((await dataStore.violations.list()).length, 1);
+    assert.equal((await dataStore.members.getByNisn('0081234567'))?.points, 10);
   });
 
   test('violations.ts: submit & add_reward dengan txId sama hanya tercatat sekali', async () => {
@@ -39,13 +39,13 @@ describe('Anti-duplikat txId', () => {
     const b = await call<{ ok: true; violation: ViolationRecord }>(violations, { method: 'POST', token: t, body: sub });
     assert.equal(a.statusCode, 200);
     assert.equal(b.body.violation.id, a.body.violation.id);
-    assert.equal((await db.getItem<Member>('members', '0011111111'))?.points, 110);
+    assert.equal((await dataStore.members.getByNisn('0011111111'))?.points, 110);
 
     const rw = { action: 'add_reward', nisn: '0011111111', rewardId: 'P04', txId: 'web-tx-2' };
     await call(violations, { method: 'POST', token: t, body: rw });
     await call(violations, { method: 'POST', token: t, body: rw });
-    assert.equal((await db.getItem<Member>('members', '0011111111'))?.points, 85);
-    assert.equal((await db.getLogs('violations')).length, 2);
+    assert.equal((await dataStore.members.getByNisn('0011111111'))?.points, 85);
+    assert.equal((await dataStore.violations.list()).length, 2);
   });
 
   test('violations.ts: request gagal validasi tidak "mengunci" txId', async () => {
@@ -65,11 +65,10 @@ describe('Anti-duplikat txId', () => {
     const b = await call<{ ok: true; reportId: string }>(reports, { method: 'POST', token: t, body });
     assert.equal(a.statusCode, 200);
     assert.equal(b.body.reportId, a.body.reportId);
-    assert.equal((await db.getLogs('reports')).length, 1);
-    const keys = await db.keys('rep_limit:*');
-    const firstKey = keys[0];
-    assert.ok(firstKey);
-    assert.equal(Number(await db.get<number>(firstKey)), 1);
+    assert.equal((await dataStore.reports.list()).length, 1);
+    const limitRows = await dataStore.rateLimits.listByPrefix('rep_limit:');
+    assert.equal(limitRows.length, 1);
+    assert.equal(limitRows[0]?.count, 1);
   });
 
   test('reports.ts: batas laporan harian siswa tetap berlaku (429 DAILY_LIMIT)', async () => {

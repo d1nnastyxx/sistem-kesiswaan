@@ -1,4 +1,4 @@
-import { ADMIN_PASS, call, resetDb, sessionFor, addStaff, addMember, isStdError, db } from './_helpers.js';
+import { ADMIN_PASS, call, resetDb, sessionFor, addStaff, addMember, isStdError, dataStore } from './_helpers.js';
 import { test, beforeEach, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import auth from '../api/auth.js';
@@ -9,12 +9,9 @@ import reports from '../api/reports.js';
 import device from '../api/device.js';
 import backup from '../api/backup.js';
 import type {
-  AuditLog,
   AuthUser,
-  Member,
   PublicMember,
   ReportRecord,
-  StaffRecord,
   UserRole,
   ViolationRecord
 } from '../types/index.js';
@@ -62,7 +59,8 @@ describe('Autentikasi dasar', () => {
   });
 
   test('staff nonaktif tidak bisa login', async () => {
-    await db.setItem<StaffRecord>('staff', 'mati', {
+    await dataStore.staff.create({
+      username: 'mati',
       fullName: 'X',
       role: 'tatib',
       active: false,
@@ -108,7 +106,7 @@ describe('Matriks RBAC endpoint data', () => {
     });
     assert.equal(r.statusCode, 200);
     assert.equal(r.body.violation.status, 'pending');
-    assert.equal((await db.getItem<Member>('members', '0011111111'))?.points, 0, 'poin belum bertambah sebelum ACC');
+    assert.equal((await dataStore.members.getByNisn('0011111111'))?.points, 0, 'poin belum bertambah sebelum ACC');
 
     for (const body of [
       { action: 'review', id: r.body.violation.id, decision: 'approved' },
@@ -139,7 +137,7 @@ describe('Matriks RBAC endpoint data', () => {
       body: { action: 'review', id: sub.body.violation.id, decision: 'approved' }
     });
     assert.equal(rev.statusCode, 200);
-    assert.equal((await db.getItem<Member>('members', '0011111111'))?.points, 20);
+    assert.equal((await dataStore.members.getByNisn('0011111111'))?.points, 20);
     const again = await call(violations, {
       method: 'POST',
       token: adm,
@@ -204,7 +202,7 @@ describe('Manajemen staff: proteksi super_admin & konfirmasi password ulang', ()
       body: { action: 'save_staff', username: 'sa2', fullName: 'SA 2', role: 'super_admin', password: 'abcd', confirmPassword: 'waka-pass' }
     });
     assert.ok(isStdError(r, 403, 'ROOT_ONLY'));
-    assert.equal(await db.getItem('staff', 'sa2'), null);
+    assert.equal(await dataStore.staff.getByUsername('sa2'), null);
   });
 
   test('super_admin tidak bisa reset/toggle/hapus akun super_admin lain', async () => {
@@ -219,7 +217,7 @@ describe('Manajemen staff: proteksi super_admin & konfirmasi password ulang', ()
       });
       assert.ok(isStdError(r, 403, 'ROOT_ONLY'), action);
     }
-    assert.ok(await db.getItem('staff', 'waka2'));
+    assert.ok(await dataStore.staff.getByUsername('waka2'));
   });
 
   test('konfirmasi password salah/kosong ditolak walau role benar', async () => {
@@ -239,7 +237,7 @@ describe('Manajemen staff: proteksi super_admin & konfirmasi password ulang', ()
       body: { action: 'save_staff', username: 'tt', fullName: 'T', role: 'tatib', password: 'abcd', confirmPassword: 'waka-pass' }
     });
     assert.equal(ok.statusCode, 200);
-    const logs = await db.getLogs<AuditLog>('audit_staff', 10);
+    const logs = await dataStore.auditLogs.list({ limit: 10 });
     assert.equal(logs[0]?.action, 'CREATE_STAFF');
   });
 

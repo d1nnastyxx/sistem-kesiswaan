@@ -8,6 +8,7 @@ export interface StaffRecord {
   role: StaffRole;
   active: boolean;
   passHash: string;
+  tokenVersion?: number;
 }
 
 export interface StaffSummary {
@@ -23,6 +24,8 @@ export interface AuthUser {
   role: UserRole;
   kelas?: string;
   type?: MemberType;
+  iat?: number;
+  tokenVersion?: number;
 }
 
 export interface Session extends AuthUser {

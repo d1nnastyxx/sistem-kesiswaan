@@ -1,7 +1,6 @@
 import * as React from 'react';
-import { AlertTriangle, RefreshCw } from 'lucide-react';
+import { AlertTriangle, RotateCcw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 
 interface ErrorBoundaryState {
   hasError: boolean;
@@ -12,48 +11,57 @@ export class ErrorBoundary extends React.Component<
   { children: React.ReactNode },
   ErrorBoundaryState
 > {
-  constructor(props: { children: React.ReactNode }) {
-    super(props);
-    this.state = { hasError: false, message: '' };
+  public state: ErrorBoundaryState = { hasError: false, message: '' };
+
+  public static getDerivedStateFromError(error: unknown): ErrorBoundaryState {
+    return {
+      hasError: true,
+      message: error instanceof Error ? error.message : 'Terjadi kesalahan tampilan tak terduga.'
+    };
   }
 
-  static getDerivedStateFromError(error: unknown): ErrorBoundaryState {
-    const message = error instanceof Error ? error.message : 'Terjadi kesalahan pada antarmuka.';
-    return { hasError: true, message };
+  public componentDidCatch(error: unknown, info: React.ErrorInfo): void {
+    console.error('[UI ERROR BOUNDARY]', error, info.componentStack);
   }
 
-  override componentDidCatch(error: unknown): void {
-    console.error('[UI ErrorBoundary]', error);
-  }
+  private handleReload = (): void => {
+    window.location.reload();
+  };
 
-  override render(): React.ReactNode {
-    if (this.state.hasError) {
-      return (
-        <div className="flex min-h-screen items-center justify-center bg-background p-4">
-          <Card className="w-full max-w-md">
-            <CardHeader>
-              <div className="mb-2 flex h-10 w-10 items-center justify-center rounded-lg bg-destructive/10 text-destructive">
-                <AlertTriangle className="h-5 w-5" />
-              </div>
-              <CardTitle>Terjadi Kesalahan Tampilan</CardTitle>
-              <CardDescription>{this.state.message}</CardDescription>
-            </CardHeader>
-            <CardContent>
-              <Button
-                className="w-full"
-                onClick={() => {
-                  this.setState({ hasError: false, message: '' });
-                  window.location.reload();
-                }}
-              >
-                <RefreshCw className="h-4 w-4" />
-                Muat Ulang Halaman
-              </Button>
-            </CardContent>
-          </Card>
+  private handleGoHome = (): void => {
+    window.location.assign('/');
+  };
+
+  public render(): React.ReactNode {
+    if (!this.state.hasError) return this.props.children;
+    return (
+      <div className="flex min-h-dvh flex-col items-center justify-center bg-background px-4 py-10 text-foreground">
+        <div className="w-full max-w-md space-y-4 rounded-xl border border-border bg-card p-6 text-center shadow-sm">
+          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-destructive/10 text-destructive">
+            <AlertTriangle className="h-6 w-6" />
+          </div>
+          <div className="space-y-1.5">
+            <h1 className="text-lg font-semibold">Terjadi Gangguan Tampilan</h1>
+            <p className="text-sm text-muted-foreground">
+              Aplikasi mengalami kesalahan tak terduga. Data Anda di server tetap aman.
+            </p>
+            {this.state.message && (
+              <p className="break-words rounded-md bg-muted px-3 py-2 font-mono text-xs text-muted-foreground">
+                {this.state.message}
+              </p>
+            )}
+          </div>
+          <div className="flex flex-col gap-2 sm:flex-row sm:justify-center">
+            <Button type="button" onClick={this.handleReload}>
+              <RotateCcw className="h-4 w-4" />
+              Muat Ulang Halaman
+            </Button>
+            <Button type="button" variant="outline" onClick={this.handleGoHome}>
+              Kembali ke Beranda
+            </Button>
+          </div>
         </div>
-      );
-    }
-    return this.props.children;
+      </div>
+    );
   }
 }

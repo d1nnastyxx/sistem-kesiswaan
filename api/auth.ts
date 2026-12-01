@@ -1,16 +1,15 @@
 import {
-  db, hashSecret, genId, getWibNow, getSession, requireRole, getConfig,
-  sendError, handleError, methodNotAllowed, getBody, cleanStr, cleanInt, BODY_LIMITS,
+  dataStore, hashSecret, verifySecret, needsRehash, genId, getWibNow, getSession, requireRole,
+  getConfig, sendError, handleError, methodNotAllowed, getBody, cleanStr, cleanInt, BODY_LIMITS,
   rateLimit, resetRateLimit, getClientIp, safeEqual, getAdminPass, verifyCallerPassword,
-  writeAudit, headerStr
+  revokeStaffSessions, writeAudit, headerStr, createSession, deleteSession, invalidateConfigCaches
 } from './_core.js';
+import { isValidCalendarDate } from './_db.js';
 import type {
   ApiRequest,
   ApiResponse,
   AuditLog,
   AuthUser,
-  Member,
-  StaffRecord,
   StaffRole,
   StaffSummary,
   StoredConfig
@@ -18,7 +17,8 @@ import type {
 
 const LOGIN_WINDOW_SEC = 15 * 60;
 const LOGIN_MAX_PER_USER = Number(process.env.RL_LOGIN_USER_MAX || 10);
-const LOGIN_MAX_PER_IP = Number(process.env.RL_LOGIN_IP_MAX || 10);
+// Default 60/15 menit per IP agar WiFi NAT sekolah tidak mudah terkunci massal.
+const LOGIN_MAX_PER_IP = Number(process.env.RL_LOGIN_IP_MAX || 60);
 const STAFF_ROLES: readonly StaffRole[] = ['super_admin', 'tatib', 'viewer'];
 
 function isStaffRole(role: string): role is StaffRole {
@@ -35,16 +35,16 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
       let auditLogs: AuditLog[] = [];
 
       if (sess.role === 'root_admin' || sess.role === 'super_admin') {
-        const [map, logs] = await Promise.all([
-          db.getAll<StaffRecord>('staff'),
-          db.getLogs<AuditLog>('audit_staff', 50)
+        const [staffRows, logs] = await Promise.all([
+          dataStore.staff.list(),
+          dataStore.auditLogs.list({ limit: 50 })
         ]);
-        staff = Object.entries(map)
-          .map(([username, u]): StaffSummary => ({
-            username,
+        staff = staffRows
+          .map((u): StaffSummary => ({
+            username: u.username,
             fullName: u.fullName,
             role: u.role,
-            active: u.active !== false
+            active: u.active
           }))
           .sort((a, b) => a.username.localeCompare(b.username));
         auditLogs = logs;
@@ -64,7 +64,6 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         return sendError(res, 400, 'VALIDATION_ERROR', 'ID dan Password/PIN wajib diisi');
       }
 
-      // Rate limit: maks percobaan gagal per username & per IP dalam 15 menit
       const ip = getClientIp(req);
       const userKey = `login:user:${identifier.toLowerCase()}`;
       const ipKey = `login:ip:${ip}`;
@@ -82,25 +81,41 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         );
       }
 
+      const nowMs = Date.now();
       let userObj: AuthUser | null = null;
-      if (identifier.toLowerCase() === 'admin' && safeEqual(secret, getAdminPass())) {
-        userObj = { id: 'admin', fullName: 'Root Admin (Induk)', role: 'root_admin' };
+      const adminPass = getAdminPass();
+      if (adminPass && identifier.toLowerCase() === 'admin' && safeEqual(secret, adminPass)) {
+        userObj = { id: 'admin', fullName: 'Root Admin (Induk)', role: 'root_admin', iat: nowMs };
       }
       if (!userObj) {
-        const st = await db.getItem<StaffRecord>('staff', identifier.toLowerCase());
-        if (st && st.active !== false && safeEqual(st.passHash, hashSecret(secret))) {
-          userObj = { id: identifier.toLowerCase(), fullName: st.fullName, role: st.role };
+        const lowerId = identifier.toLowerCase();
+        const st = await dataStore.staff.getByUsername(lowerId);
+        if (st && st.active && verifySecret(secret, st.passHash)) {
+          if (needsRehash(st.passHash)) {
+            await dataStore.staff.update(lowerId, { passHash: hashSecret(secret) });
+          }
+          userObj = {
+            id: lowerId,
+            fullName: st.fullName,
+            role: st.role,
+            iat: nowMs,
+            tokenVersion: Number(st.tokenVersion || 1)
+          };
         }
       }
       if (!userObj && /^\d{1,18}$/.test(identifier)) {
-        const m = await db.getItem<Member>('members', identifier);
-        if (m && safeEqual(m.pinHash, hashSecret(secret))) {
+        const m = await dataStore.members.getByNisn(identifier);
+        if (m && verifySecret(secret, m.pinHash)) {
+          if (needsRehash(m.pinHash)) {
+            await dataStore.members.update(identifier, { pinHash: hashSecret(secret) });
+          }
           userObj = {
             id: String(m.nisn),
             fullName: m.name,
             kelas: m.kelas || '',
             type: m.type || 'siswa',
-            role: 'user'
+            role: 'user',
+            iat: nowMs
           };
         }
       }
@@ -115,13 +130,13 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
 
       await resetRateLimit(userKey);
       const token = genId(24);
-      await db.set<AuthUser>(`sess:${token}`, userObj, 86400);
+      await createSession(token, userObj, 86_400);
       return res.status(200).json({ token, user: userObj });
     }
 
     if (action === 'logout') {
       const token = headerStr(req.headers['x-auth-token']);
-      if (token && token.length <= 128) await db.del(`sess:${token}`);
+      if (token && token.length <= 128) await deleteSession(token);
       return res.status(200).json({ ok: true });
     }
 
@@ -136,7 +151,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
       if (!username || username === 'admin') {
         return sendError(res, 400, 'VALIDATION_ERROR', 'Username tidak valid');
       }
-      const existing = await db.getItem<StaffRecord>('staff', username);
+      const existing = await dataStore.staff.getByUsername(username);
 
       if (action === 'save_staff') {
         const fullName = cleanStr(body.fullName, 80);
@@ -156,13 +171,25 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
           return sendError(res, 400, 'VALIDATION_ERROR', 'Password minimal 4 karakter');
         }
 
-        const record: StaffRecord = {
+        const shouldRevoke = Boolean(existing && (password || existing.role !== role));
+        const nextVersion = existing
+          ? Number(existing.tokenVersion || 1) + (shouldRevoke ? 1 : 0)
+          : 1;
+
+        await dataStore.staff.upsert({
+          username,
           fullName,
           role,
-          active: existing ? existing.active !== false : true,
-          passHash: password ? hashSecret(password) : existing!.passHash
-        };
-        await db.setItem<StaffRecord>('staff', username, record);
+          active: existing ? existing.active : true,
+          passHash: password ? hashSecret(password) : existing!.passHash,
+          tokenVersion: nextVersion,
+          revokedAt: existing?.revokedAt ?? null,
+          createdAt: existing?.createdAt
+        });
+
+        if (shouldRevoke) {
+          await revokeStaffSessions(username);
+        }
         await writeAudit(sess, existing ? 'EDIT_STAFF' : 'CREATE_STAFF', username, `Role: ${role}`);
         return res.status(200).json({ ok: true });
       }
@@ -177,14 +204,23 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         if (newPassword.length < 4) {
           return sendError(res, 400, 'VALIDATION_ERROR', 'Password baru minimal 4 karakter');
         }
-        await db.setItem<StaffRecord>('staff', username, { ...existing, passHash: hashSecret(newPassword) });
+        await dataStore.staff.update(username, {
+          passHash: hashSecret(newPassword),
+          tokenVersion: Number(existing.tokenVersion || 1) + 1
+        });
+        await revokeStaffSessions(username);
         await writeAudit(sess, 'RESET_PASSWORD', username, `Role: ${existing.role}`);
       } else if (action === 'toggle_staff') {
-        const nextActive = !(existing.active !== false);
-        await db.setItem<StaffRecord>('staff', username, { ...existing, active: nextActive });
+        const nextActive = !existing.active;
+        await dataStore.staff.update(username, {
+          active: nextActive,
+          tokenVersion: Number(existing.tokenVersion || 1) + 1
+        });
+        if (!nextActive) await revokeStaffSessions(username);
         await writeAudit(sess, nextActive ? 'ENABLE_STAFF' : 'DISABLE_STAFF', username, `Role: ${existing.role}`);
       } else if (action === 'delete_staff') {
-        await db.delItem('staff', username);
+        await dataStore.staff.delete(username);
+        await revokeStaffSessions(username);
         await writeAudit(sess, 'DELETE_STAFF', username, `Role: ${existing.role}`);
       }
       return res.status(200).json({ ok: true });
@@ -203,7 +239,8 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         latePoints: cleanInt(body.latePoints, 0, 100, cur.latePoints),
         maxReportsPerDay: cleanInt(body.maxReportsPerDay, 0, 50, cur.maxReportsPerDay)
       };
-      await db.set<StoredConfig>('config', next);
+      await dataStore.appConfig.set<StoredConfig>('config', next);
+      await invalidateConfigCaches();
       await writeAudit(sess, 'SAVE_CONFIG', 'config', JSON.stringify(next));
       return res.status(200).json({ ok: true, config: { ...cur, ...next } });
     }
@@ -217,19 +254,22 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
       const target = cleanStr(body.target, 30);
       const date = cleanStr(body.date || getWibNow().date, 10);
       if (target === 'attendance') {
-        if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+        if (!isValidCalendarDate(date)) {
           return sendError(res, 400, 'VALIDATION_ERROR', 'Format tanggal salah');
         }
-        await db.del(`att:${date}`);
+        await dataStore.attendance.deleteByDate(date);
         await writeAudit(sess, 'CLEAR_LOG', `att:${date}`, 'Hapus log absensi harian');
       } else if (target === 'violations') {
-        await db.del('violations');
+        await dataStore.violations.deleteAll();
         await writeAudit(sess, 'CLEAR_LOG', 'violations', 'Hapus seluruh log pelanggaran');
       } else if (target === 'reports') {
-        await db.del('reports');
+        await dataStore.transaction(async (tx) => {
+          await tx.reportEvidences.deleteAll();
+          await tx.reports.deleteAll();
+        });
         await writeAudit(sess, 'CLEAR_LOG', 'reports', 'Hapus seluruh log laporan rahasia');
       } else if (target === 'audit_staff') {
-        await db.del('audit_staff');
+        await dataStore.auditLogs.deleteAll();
         await writeAudit(sess, 'CLEAR_LOG', 'audit_staff', 'Audit log dibersihkan oleh Root Admin');
       } else {
         return sendError(res, 400, 'VALIDATION_ERROR', 'Target log tidak valid');

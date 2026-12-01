@@ -1,28 +1,27 @@
 import {
-  db, hashSecret, genId, getWibNow, requireRole, getSanction,
+  dataStore, hashSecret, genId, requireRole, getSanction, HttpError,
   sendError, handleError, methodNotAllowed, getBody, cleanStr, cleanInt, BODY_LIMITS,
-  rateLimit, getClientIp, queryStr, isPlainObject
+  rateLimit, getClientIp, queryStr, isPlainObject, invalidateMemberCaches
 } from './_core.js';
+import { UniqueConstraintError, wibFullToMs } from './_db.js';
 import type {
   ApiRequest,
   ApiResponse,
   BulkImportSkipped,
-  Member,
   MemberType,
-  PendingMember,
   PublicInviteInfo,
   PublicMember,
   PublicPendingMember,
-  RegistrationInvite,
-  RfidMapping
+  RegistrationInvite
 } from '../types/index.js';
+import type { MemberCreateInput } from '../types/database.js';
 
 const REGISTER_WINDOW_SEC = 15 * 60;
-const REGISTER_MAX_PER_IP = Number(process.env.RL_REGISTER_IP_MAX || 5);
+// Default 50/15 menit per IP agar 1 kelas (36+ siswa) di WiFi NAT sekolah bisa mendaftar serentak.
+const REGISTER_MAX_PER_IP = Number(process.env.RL_REGISTER_IP_MAX || 50);
 const MAX_IMPORT_ROWS = 2000;
 
 const cleanNisn = (v: unknown): string => cleanStr(v, 18).replace(/\s/g, '');
-// Harus identik dengan normalisasi UID di attendance.ts (trim + uppercase)
 const cleanUid = (v: unknown): string => cleanStr(v, 32).toUpperCase();
 const cleanKelas = (v: unknown): string => cleanStr(v, 20).toUpperCase();
 
@@ -31,7 +30,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
     const inviteQuery = queryStr(req.query?.invite);
     if (req.method === 'GET' && inviteQuery) {
       const code = cleanStr(inviteQuery, 32).toUpperCase();
-      const inv = await db.getItem<RegistrationInvite>('invites', code);
+      const inv = await dataStore.invites.getByCode(code);
       if (!inv || !inv.active) {
         return sendError(res, 404, 'NOT_FOUND', 'Link pendaftaran tidak valid atau sudah dicabut.');
       }
@@ -55,7 +54,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
       if (!sess) return;
 
       if (sess.role === 'user') {
-        const me = await db.getItem<Member>('members', sess.id);
+        const me = await dataStore.members.getByNisn(sess.id);
         if (!me) return sendError(res, 404, 'NOT_FOUND', 'Profil tidak ditemukan');
         const pts = Number(me.points || 0);
         const profile: PublicMember = {
@@ -70,13 +69,13 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         return res.status(200).json({ me: profile });
       }
 
-      const [memMap, pendMap, invMap] = await Promise.all([
-        db.getAll<Member>('members'),
-        db.getAll<PendingMember>('pending_members'),
-        db.getAll<RegistrationInvite>('invites')
+      const [memList, pendList, invList] = await Promise.all([
+        dataStore.members.list({ limit: 5000 }),
+        dataStore.pendingMembers.list({ limit: 2000 }),
+        dataStore.invites.list()
       ]);
 
-      const members: PublicMember[] = Object.values(memMap)
+      const members: PublicMember[] = memList
         .map((m): PublicMember => {
           const pts = Number(m.points || 0);
           return {
@@ -91,8 +90,8 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         })
         .sort((a, b) => `${a.kelas}${a.name}`.localeCompare(`${b.kelas}${b.name}`));
 
-      const pending: PublicPendingMember[] = Object.values(pendMap).map(({ pinHash: _pinHash, ...p }) => p);
-      const invites = Object.values(invMap).sort((a, b) => b.createdAtMs - a.createdAtMs);
+      const pending: PublicPendingMember[] = pendList.map(({ pinHash: _pinHash, ...p }) => p);
+      const invites = [...invList].sort((a, b) => b.createdAtMs - a.createdAtMs);
       return res.status(200).json({ members, pending, invites });
     }
 
@@ -126,43 +125,55 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
       if (!/^\d{4,6}$/.test(pin)) {
         return sendError(res, 400, 'VALIDATION_ERROR', 'PIN harus berupa 4 sampai 6 digit angka.');
       }
-
-      const inv = code ? await db.getItem<RegistrationInvite>('invites', code) : null;
-      if (!inv || !inv.active) {
+      if (!code) {
         return sendError(res, 403, 'INVITE_INVALID', 'Link pendaftaran tidak valid atau sudah ditutup.');
       }
-      if (Date.now() > Number(inv.expiresAt)) {
-        return sendError(res, 403, 'INVITE_EXPIRED', 'Masa aktif link pendaftaran telah berakhir.');
-      }
-      if (Number(inv.used || 0) >= Number(inv.quota || 0)) {
-        return sendError(res, 403, 'INVITE_FULL', 'Kuota pendaftaran kelas ini sudah penuh.');
-      }
 
-      const [existsMember, existsPending] = await Promise.all([
-        db.getItem<Member>('members', nisn),
-        db.getItem<PendingMember>('pending_members', nisn)
-      ]);
-      if (existsMember) return sendError(res, 409, 'CONFLICT', 'NISN ini sudah terdaftar aktif di sistem.');
-      if (existsPending) {
-        return sendError(res, 409, 'CONFLICT', 'NISN ini sudah mendaftar dan menunggu verifikasi.');
-      }
+      const pinHash = hashSecret(pin);
+      const nowMs = Date.now();
 
-      const record: PendingMember = {
-        nisn,
-        name,
-        kelas: inv.kelas,
-        type: 'siswa',
-        uid: '',
-        pinHash: hashSecret(pin),
-        points: 0,
-        inviteCode: code,
-        registeredAt: getWibNow().full
-      };
+      await dataStore.transaction(async (tx) => {
+        const [existsMember, existsPending] = await Promise.all([
+          tx.members.getByNisn(nisn),
+          tx.pendingMembers.getByNisn(nisn)
+        ]);
+        if (existsMember) throw new HttpError(409, 'CONFLICT', 'NISN ini sudah terdaftar aktif di sistem.');
+        if (existsPending) {
+          throw new HttpError(409, 'CONFLICT', 'NISN ini sudah mendaftar dan menunggu verifikasi.');
+        }
 
-      await Promise.all([
-        db.setItem<PendingMember>('pending_members', nisn, record),
-        db.setItem<RegistrationInvite>('invites', code, { ...inv, used: Number(inv.used || 0) + 1 })
-      ]);
+        const consumed = await tx.invites.consumeQuotaAtomically(code, nowMs);
+        if (!consumed) {
+          const inv = await tx.invites.getByCode(code);
+          if (!inv || !inv.active) {
+            throw new HttpError(403, 'INVITE_INVALID', 'Link pendaftaran tidak valid atau sudah ditutup.');
+          }
+          if (nowMs > Number(inv.expiresAt)) {
+            throw new HttpError(403, 'INVITE_EXPIRED', 'Masa aktif link pendaftaran telah berakhir.');
+          }
+          throw new HttpError(403, 'INVITE_FULL', 'Kuota pendaftaran kelas ini sudah penuh.');
+        }
+
+        try {
+          await tx.pendingMembers.create({
+            nisn,
+            name,
+            kelas: consumed.kelas,
+            type: 'siswa',
+            uid: null,
+            pinHash,
+            points: 0,
+            inviteCode: code,
+            registeredAt: nowMs
+          });
+        } catch (err) {
+          if (err instanceof UniqueConstraintError) {
+            throw new HttpError(409, 'CONFLICT', 'NISN ini sudah mendaftar dan menunggu verifikasi.');
+          }
+          throw err;
+        }
+      });
+
       return res.status(200).json({
         ok: true,
         message: 'Pendaftaran berhasil! Tunggu verifikasi Waka Kesiswaan/Tatib.'
@@ -178,55 +189,86 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
       const hours = cleanInt(body.hours, 1, 168, 24);
       if (!kelas) return sendError(res, 400, 'VALIDATION_ERROR', 'Nama kelas wajib diisi.');
       const code = `${kelas.replace(/[^A-Z0-9]/g, '').slice(0, 5)}-${genId(2).toUpperCase()}`;
-      const inv: RegistrationInvite = {
+      const nowMs = Date.now();
+      const inv: RegistrationInvite = await dataStore.invites.create({
         code,
         kelas,
         quota,
         used: 0,
         active: true,
-        createdAtMs: Date.now(),
-        expiresAt: Date.now() + hours * 3600 * 1000,
+        createdAtMs: nowMs,
+        expiresAt: nowMs + hours * 3600 * 1000,
         createdBy: sess.fullName
-      };
-      await db.setItem<RegistrationInvite>('invites', code, inv);
+      });
       return res.status(200).json({ ok: true, invite: inv });
     }
 
     if (action === 'revoke_invite') {
       const code = cleanStr(body.code, 32).toUpperCase();
-      const inv = code ? await db.getItem<RegistrationInvite>('invites', code) : null;
-      if (inv) await db.setItem<RegistrationInvite>('invites', code, { ...inv, active: false });
+      if (code) {
+        await dataStore.invites.update(code, { active: false });
+      }
       return res.status(200).json({ ok: true });
     }
 
     if (action === 'approve_pending') {
       const nisn = cleanNisn(body.nisn);
-      const pend = nisn ? await db.getItem<PendingMember>('pending_members', nisn) : null;
-      if (!pend) return sendError(res, 404, 'NOT_FOUND', 'Data antrean tidak ditemukan');
-      await Promise.all([
-        db.setItem<Member>('members', nisn, { ...pend, nisn }),
-        db.delItem('pending_members', nisn)
-      ]);
+      if (!nisn || !/^\d{1,18}$/.test(nisn)) {
+        return sendError(res, 404, 'NOT_FOUND', 'Data antrean tidak ditemukan');
+      }
+      const approvedUid = await dataStore.transaction(async (tx) => {
+        const pend = await tx.pendingMembers.getByNisn(nisn);
+        if (!pend) throw new HttpError(404, 'NOT_FOUND', 'Data antrean tidak ditemukan');
+        await tx.members.upsert({
+          nisn: pend.nisn,
+          name: pend.name,
+          kelas: pend.kelas,
+          type: pend.type,
+          uid: pend.uid || null,
+          pinHash: pend.pinHash || null,
+          points: pend.points,
+          inviteCode: pend.inviteCode || null,
+          registeredAt: pend.registeredAt ? wibFullToMs(pend.registeredAt) : null
+        });
+        await tx.pendingMembers.delete(nisn);
+        return pend.uid;
+      });
+      await invalidateMemberCaches([approvedUid]);
       return res.status(200).json({ ok: true });
     }
 
     if (action === 'approve_all_pending') {
-      const pendMap = await db.getAll<PendingMember>('pending_members');
-      const count = Object.keys(pendMap).length;
-      if (count > 0) {
-        const batch: Record<string, Member> = {};
-        for (const [nisn, p] of Object.entries(pendMap)) {
-          batch[nisn] = { ...p, nisn };
+      const { count, uids } = await dataStore.transaction(async (tx) => {
+        const pendList = await tx.pendingMembers.list({ limit: 2000 });
+        const total = pendList.length;
+        const affectedUids: string[] = [];
+        if (total > 0) {
+          const batch: MemberCreateInput[] = pendList.map((p) => {
+            if (p.uid) affectedUids.push(p.uid);
+            return {
+              nisn: p.nisn,
+              name: p.name,
+              kelas: p.kelas,
+              type: p.type,
+              uid: p.uid || null,
+              pinHash: p.pinHash || null,
+              points: p.points,
+              inviteCode: p.inviteCode || null,
+              registeredAt: p.registeredAt ? wibFullToMs(p.registeredAt) : null
+            };
+          });
+          await tx.members.bulkImport(batch);
+          await tx.pendingMembers.deleteAll();
         }
-        await db.setItems<Member>('members', batch);
-        await db.del('pending_members');
-      }
+        return { count: total, uids: affectedUids };
+      });
+      if (count > 0) await invalidateMemberCaches(uids);
       return res.status(200).json({ ok: true, count });
     }
 
     if (action === 'reject_pending') {
       const nisn = cleanNisn(body.nisn);
-      if (nisn) await db.delItem('pending_members', nisn);
+      if (nisn && /^\d{1,18}$/.test(nisn)) await dataStore.pendingMembers.delete(nisn);
       return res.status(200).json({ ok: true });
     }
 
@@ -248,103 +290,125 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
         return sendError(res, 400, 'VALIDATION_ERROR', 'PIN harus berupa 4 sampai 6 digit angka.');
       }
 
-      if (uid) {
-        const allMembers = await db.getAll<Member>('members');
-        const dup = Object.values(allMembers).find(m => m.uid === uid && String(m.nisn) !== nisn);
-        if (dup) {
-          return sendError(
-            res,
-            409,
-            'UID_CONFLICT',
-            `UID ${uid} sudah terdaftar pada ${dup.name} (NISN: ${dup.nisn}).`
-          );
+      const staleUid = await dataStore.transaction(async (tx) => {
+        if (uid) {
+          const dup = await tx.members.getByUid(uid);
+          if (dup && String(dup.nisn) !== nisn) {
+            throw new HttpError(
+              409,
+              'UID_CONFLICT',
+              `UID ${uid} sudah terdaftar pada ${dup.name} (NISN: ${dup.nisn}).`
+            );
+          }
         }
-      }
 
-      const existing = await db.getItem<Member>('members', nisn);
-      if (existing?.uid && existing.uid !== uid) await db.delItem('rfid_map', existing.uid);
+        const existing = await tx.members.getByNisn(nisn);
+        const oldUid = existing?.uid || '';
+        const pinHash = pin ? hashSecret(pin) : (existing?.pinHash || hashSecret(nisn.slice(-6)));
 
-      const record: Member = {
-        ...(existing ?? {}),
-        nisn,
-        name,
-        kelas,
-        type,
-        uid,
-        pinHash: pin ? hashSecret(pin) : (existing?.pinHash || hashSecret(nisn.slice(-6))),
-        points: Number(existing?.points || 0)
-      };
-      const tasks: Array<Promise<unknown>> = [db.setItem<Member>('members', nisn, record)];
-      // Simpan sebagai objek { nisn } agar Upstash Redis tidak menghapus angka 0 di depan
-      if (uid) tasks.push(db.setItem<RfidMapping>('rfid_map', uid, { nisn }));
-      await Promise.all(tasks);
+        try {
+          await tx.members.upsert({
+            nisn,
+            name,
+            kelas,
+            type,
+            uid: uid || null,
+            pinHash,
+            points: Number(existing?.points || 0),
+            inviteCode: existing?.inviteCode ?? null,
+            registeredAt: existing?.registeredAt ? wibFullToMs(existing.registeredAt) : null
+          });
+        } catch (err) {
+          if (err instanceof UniqueConstraintError) {
+            throw new HttpError(409, 'UID_CONFLICT', `UID ${uid} sudah terdaftar pada siswa lain.`);
+          }
+          throw err;
+        }
+        return oldUid;
+      });
+
+      await invalidateMemberCaches([staleUid, uid]);
       return res.status(200).json({ ok: true });
     }
 
     if (action === 'bulk_import') {
       const rows = Array.isArray(body.rows) ? body.rows.slice(0, MAX_IMPORT_ROWS) : [];
-      const allMembers = await db.getAll<Member>('members');
-      const uidOwner = new Map<string, string>();
-      for (const m of Object.values(allMembers)) {
-        if (m.uid) uidOwner.set(m.uid, String(m.nisn));
-      }
 
-      const memberBatch: Record<string, Member> = {};
-      const rfidBatch: Record<string, RfidMapping> = {};
-      const staleUids: string[] = [];
-      const skipped: BulkImportSkipped[] = [];
-      let imported = 0;
+      const { imported, skipped, touchedUids } = await dataStore.transaction(async (tx) => {
+        const allMembers = await tx.members.list({ limit: 5000 });
+        const byNisn = new Map(allMembers.map((m) => [String(m.nisn), m]));
+        const uidOwner = new Map<string, string>();
+        for (const m of allMembers) {
+          if (m.uid) uidOwner.set(m.uid, String(m.nisn));
+        }
 
-      for (const r of rows) {
-        if (!isPlainObject(r)) continue;
-        const nisn = cleanNisn(r.nisn);
-        const name = cleanStr(r.name, 80);
-        if (!nisn || !name || !/^\d{1,18}$/.test(nisn)) {
-          skipped.push({ nisn, reason: 'Data tidak valid' });
-          continue;
+        const toImport: MemberCreateInput[] = [];
+        const skippedRows: BulkImportSkipped[] = [];
+        const uidsToInvalidate: string[] = [];
+        let importedCount = 0;
+
+        // scrypt cost ringan (N=1024) saat bulk import agar 1000+ baris tidak timeout,
+        // lalu auto-upgrade ke N=16384 secara transparan saat siswa login pertama kali.
+        for (const r of rows) {
+          if (!isPlainObject(r)) continue;
+          const nisn = cleanNisn(r.nisn);
+          const name = cleanStr(r.name, 80);
+          if (!nisn || !name || !/^\d{1,18}$/.test(nisn)) {
+            skippedRows.push({ nisn, reason: 'Data tidak valid' });
+            continue;
+          }
+          const uid = cleanUid(r.uid);
+          if (uid && uidOwner.has(uid) && uidOwner.get(uid) !== nisn) {
+            skippedRows.push({ nisn, reason: `UID ${uid} dipakai NISN ${uidOwner.get(uid)}` });
+            continue;
+          }
+          const existing = byNisn.get(nisn) ?? null;
+          const pinRaw = cleanStr(r.pin, 6);
+          const pin = /^\d{4,6}$/.test(pinRaw) ? pinRaw : '';
+          if (existing?.uid && existing.uid !== uid) {
+            uidsToInvalidate.push(existing.uid);
+            uidOwner.delete(existing.uid);
+          }
+
+          toImport.push({
+            nisn,
+            name,
+            kelas: cleanKelas(r.kelas),
+            type: r.type === 'guru' ? 'guru' : 'siswa',
+            uid: uid || null,
+            pinHash: pin ? hashSecret(pin, 1024) : (existing?.pinHash || hashSecret(nisn.slice(-6), 1024)),
+            points: Number(existing?.points || 0),
+            inviteCode: existing?.inviteCode ?? null,
+            registeredAt: existing?.registeredAt ? wibFullToMs(existing.registeredAt) : null
+          });
+
+          if (uid) {
+            uidOwner.set(uid, nisn);
+            uidsToInvalidate.push(uid);
+          }
+          importedCount++;
         }
-        const uid = cleanUid(r.uid);
-        if (uid && uidOwner.has(uid) && uidOwner.get(uid) !== nisn) {
-          skipped.push({ nisn, reason: `UID ${uid} dipakai NISN ${uidOwner.get(uid)}` });
-          continue;
+
+        if (toImport.length > 0) {
+          await tx.members.bulkImport(toImport);
         }
-        const existing = allMembers[nisn] ?? null;
-        const pinRaw = cleanStr(r.pin, 6);
-        const pin = /^\d{4,6}$/.test(pinRaw) ? pinRaw : '';
-        if (existing?.uid && existing.uid !== uid) {
-          staleUids.push(existing.uid);
-          uidOwner.delete(existing.uid);
-        }
-        memberBatch[nisn] = {
-          ...(existing ?? {}),
-          nisn,
-          name,
-          kelas: cleanKelas(r.kelas),
-          type: r.type === 'guru' ? 'guru' : 'siswa',
-          uid,
-          pinHash: pin ? hashSecret(pin) : (existing?.pinHash || hashSecret(nisn.slice(-6))),
-          points: Number(existing?.points || 0)
-        };
-        if (uid) {
-          rfidBatch[uid] = { nisn };
-          uidOwner.set(uid, nisn);
-        }
-        imported++;
-      }
-      if (imported > 0) {
-        await Promise.all(staleUids.filter(u => !rfidBatch[u]).map(u => db.delItem('rfid_map', u)));
-        await db.setItems<Member>('members', memberBatch);
-        if (Object.keys(rfidBatch).length > 0) await db.setItems<RfidMapping>('rfid_map', rfidBatch);
-      }
+
+        return { imported: importedCount, skipped: skippedRows, touchedUids: uidsToInvalidate };
+      });
+
+      if (imported > 0) await invalidateMemberCaches(touchedUids);
       return res.status(200).json({ ok: true, imported, skipped });
     }
 
     if (action === 'delete') {
       const nisn = cleanNisn(body.nisn);
       if (!nisn) return sendError(res, 400, 'VALIDATION_ERROR', 'NISN wajib diisi.');
-      const existing = await db.getItem<Member>('members', nisn);
-      if (existing?.uid) await db.delItem('rfid_map', existing.uid);
-      await db.delItem('members', nisn);
+      const deletedUid = await dataStore.transaction(async (tx) => {
+        const existing = await tx.members.getByNisn(nisn);
+        if (existing) await tx.members.delete(nisn);
+        return existing?.uid || '';
+      });
+      await invalidateMemberCaches([deletedUid]);
       return res.status(200).json({ ok: true });
     }
 

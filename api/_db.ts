@@ -1,33 +1,57 @@
 // =========================================================
-// DATABASE ACCESS GATEWAY (satu-satunya pintu akses database)
-// Seluruh api/*.ts hanya boleh mengimpor `db` dari modul ini.
-// Arsitektur Ports & Adapters memungkinkan penambahan adapter
-// MySQL / PostgreSQL / MongoDB / SQLite tanpa mengubah API handler.
+// DATABASE ACCESS GATEWAY (satu-satunya pintu akses SQL)
+// Seluruh api/*.ts hanya mengakses `dataStore` (Domain Repository Pattern).
 // =========================================================
-import { createDatabaseAdapter } from './_db/factory.js';
-import type { DatabaseAdapter } from './_db/contracts.js';
-
-export const db: DatabaseAdapter = createDatabaseAdapter();
-
-export { createDatabaseAdapter, resolveDatabaseProvider } from './_db/factory.js';
-export { createRedisAdapter } from './_db/adapters/redis.js';
-export { createMemoryAdapter } from './_db/adapters/memory.js';
 export {
-  ACTIVE_PROVIDERS,
-  PLANNED_PROVIDERS,
-  ALL_DATABASE_PROVIDERS
-} from './_db/contracts.js';
-export type {
-  DatabaseAdapter,
-  DatabaseCapabilities,
-  DatabaseFactoryOptions,
-  DatabaseHealth,
-  DatabaseProvider,
-  MemoryDatabaseAdapter
-} from './_db/contracts.js';
-export {
+  dataStore,
+  getDataStore,
+  closeDataStore,
+  createDataStore,
+  resolveDatabaseDriver,
+  SUPPORTED_DRIVERS,
   DatabaseConfigError,
   DatabaseError,
-  UnsupportedOperationError,
-  UnsupportedProviderError
-} from './_db/errors.js';
+  UniqueConstraintError,
+  UnsupportedDriverError,
+  isUniqueViolationError,
+  computeAcademicYearFromDate,
+  computeAcademicYearFromMs,
+  isValidAcademicYear,
+  monotonicNowMs,
+  msToWibDate,
+  msToWibFull,
+  resolveAcademicYear,
+  wibFullToMs,
+  cleanupExpiredRecords,
+  triggerOpportunisticCleanup,
+  assertValidDate,
+  assertValidNisn,
+  isValidCalendarDate,
+  isValidNisn,
+  normalizePagination,
+  resolveAllowedSortKey,
+  validateEnumAllowlist
+} from './_db/index.js';
+
+export type {
+  AppConfigRepository,
+  AttendanceRepository,
+  AuditLogRepository,
+  DatabaseDriver,
+  DatabaseFactoryOptions,
+  DatabaseHealth,
+  DataStore,
+  DeviceRepository,
+  IdempotencyRepository,
+  InviteRepository,
+  MemberRepository,
+  PendingMemberRepository,
+  RateLimitRepository,
+  ReportEvidenceRepository,
+  ReportRepository,
+  SessionRepository,
+  SqliteSynchronousMode,
+  StaffRepository,
+  UnknownUidRepository,
+  ViolationRepository
+} from './_db/index.js';

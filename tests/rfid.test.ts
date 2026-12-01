@@ -1,25 +1,21 @@
-import { call, resetDb, sessionFor, addMember, db, DEVICE_KEY, isStdError } from './_helpers.js';
+import { call, resetDb, sessionFor, addMember, dataStore, DEVICE_KEY, isStdError } from './_helpers.js';
 import { test, beforeEach, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import users from '../api/users.js';
 import attendance from '../api/attendance.js';
 import device from '../api/device.js';
 import type {
-  DeviceInfo,
-  Member,
   PendingUidCapture,
-  RfidMapping,
   TapOkInResponse,
   TapOkOutResponse,
-  TapResponse,
-  UnknownUidLog
+  TapResponse
 } from '../types/index.js';
 
 beforeEach(resetDb);
 const dev = { 'x-device-key': DEVICE_KEY };
 
-describe('rfid_map & keutuhan NISN berawalan 0', () => {
-  test('save menyimpan rfid_map sebagai objek { nisn } string dengan 0 di depan', async () => {
+describe('RFID UID & keutuhan NISN berawalan 0', () => {
+  test('save menyimpan UID unik & NISN string dengan 0 di depan di tabel members', async () => {
     const t = await sessionFor('super_admin');
     const r = await call(users, {
       method: 'POST',
@@ -27,11 +23,11 @@ describe('rfid_map & keutuhan NISN berawalan 0', () => {
       body: { action: 'save', nisn: '0012345678', name: 'Ani', kelas: 'x-1', uid: 'deadbeef' }
     });
     assert.equal(r.statusCode, 200);
-    const map = await db.getItem<RfidMapping>('rfid_map', 'DEADBEEF');
-    assert.deepEqual(map, { nisn: '0012345678' });
-    assert.equal(typeof map?.nisn, 'string');
-    assert.notEqual(map?.nisn, '12345678');
-    const m = await db.getItem<Member>('members', '0012345678');
+    const byUid = await dataStore.members.getByUid('DEADBEEF');
+    assert.equal(byUid?.nisn, '0012345678');
+    assert.equal(typeof byUid?.nisn, 'string');
+    assert.notEqual(byUid?.nisn, '12345678');
+    const m = await dataStore.members.getByNisn('0012345678');
     assert.equal(m?.nisn, '0012345678');
     assert.equal(m?.kelas, 'X-1');
   });
@@ -50,11 +46,11 @@ describe('rfid_map & keutuhan NISN berawalan 0', () => {
     });
     assert.equal(r.body.status, 'OK');
     assert.equal(r.body.name, 'Nol Banyak');
-    assert.ok(await db.getItem('att:2026-11-28', '0000000123'));
+    assert.ok(await dataStore.attendance.getByDateAndNisn('2026-11-28', '0000000123'));
   });
 
-  test('auto-heal: rfid_map lama (angka tanpa 0) diperbaiki menjadi { nisn } saat tap', async () => {
-    await db.setItem<Member>('members', '0081234567', {
+  test('lookup UID langsung dari members menjaga keutuhan NISN berawalan 0 tanpa korupsi rfid_map', async () => {
+    await dataStore.members.create({
       nisn: '0081234567',
       name: 'Legacy',
       kelas: 'XII-A',
@@ -63,15 +59,15 @@ describe('rfid_map & keutuhan NISN berawalan 0', () => {
       pinHash: 'x',
       points: 0
     });
-    assert.ok(db._rawHashSet);
-    await db._rawHashSet('rfid_map', 'CAFEBABE', '81234567'); // data lama yang sudah rusak
     const r = await call<TapOkInResponse>(attendance, {
       method: 'POST',
       headers: dev,
-      body: { action: 'tap', uid: 'CAFEBABE', offlineTime: '2026-11-28 06:50:00' }
+      body: { action: 'tap', uid: 'cafebabe', offlineTime: '2026-11-28 06:50:00' }
     });
     assert.equal(r.body.status, 'OK');
-    assert.deepEqual(await db.getItem('rfid_map', 'CAFEBABE'), { nisn: '0081234567' });
+    const summary = await dataStore.members.findSummaryByUid('CAFEBABE');
+    assert.equal(summary?.nisn, '0081234567');
+    assert.ok(await dataStore.attendance.getByDateAndNisn('2026-11-28', '0081234567'));
   });
 
   test('UID duplikat antar siswa ditolak (409 UID_CONFLICT)', async () => {
@@ -79,8 +75,8 @@ describe('rfid_map & keutuhan NISN berawalan 0', () => {
     await call(users, { method: 'POST', token: t, body: { action: 'save', nisn: '0011111111', name: 'Satu', uid: 'AAAA0001' } });
     const dup = await call(users, { method: 'POST', token: t, body: { action: 'save', nisn: '0022222222', name: 'Dua', uid: 'aaaa0001' } });
     assert.ok(isStdError(dup, 409, 'UID_CONFLICT'));
-    assert.equal(await db.getItem('members', '0022222222'), null);
-    assert.deepEqual(await db.getItem('rfid_map', 'AAAA0001'), { nisn: '0011111111' });
+    assert.equal(await dataStore.members.getByNisn('0022222222'), null);
+    assert.equal((await dataStore.members.getByUid('AAAA0001'))?.nisn, '0011111111');
   });
 
   test('siswa yang sama boleh menyimpan ulang UID miliknya & ganti UID menghapus map lama', async () => {
@@ -91,8 +87,8 @@ describe('rfid_map & keutuhan NISN berawalan 0', () => {
       200
     );
     await call(users, { method: 'POST', token: t, body: { action: 'save', nisn: '0011111111', name: 'Satu Edit', uid: 'BBBB0002' } });
-    assert.equal(await db.getItem('rfid_map', 'AAAA0001'), null);
-    assert.deepEqual(await db.getItem('rfid_map', 'BBBB0002'), { nisn: '0011111111' });
+    assert.equal(await dataStore.members.getByUid('AAAA0001'), null);
+    assert.equal((await dataStore.members.getByUid('BBBB0002'))?.nisn, '0011111111');
   });
 
   test('bulk_import menolak UID yang sudah dipakai siswa lain & menjaga 0 di depan', async () => {
@@ -114,9 +110,9 @@ describe('rfid_map & keutuhan NISN berawalan 0', () => {
     assert.equal(r.statusCode, 200);
     assert.equal(r.body.imported, 2);
     assert.equal(r.body.skipped.length, 2);
-    assert.deepEqual(await db.getItem('rfid_map', 'CCCC0003'), { nisn: '0044444444' });
-    assert.equal(await db.getItem('members', '0033333333'), null);
-    assert.equal((await db.getItem<Member>('members', '0011111111'))?.points, 40, 'import ulang tidak boleh mereset poin');
+    assert.equal((await dataStore.members.getByUid('CCCC0003'))?.nisn, '0044444444');
+    assert.equal(await dataStore.members.getByNisn('0033333333'), null);
+    assert.equal((await dataStore.members.getByNisn('0011111111'))?.points, 40, 'import ulang tidak boleh mereset poin');
   });
 
   test('UID tidak dikenal -> UNKNOWN + tercatat di unknown_logs; mode REG_CAPTURE', async () => {
@@ -126,7 +122,7 @@ describe('rfid_map & keutuhan NISN berawalan 0', () => {
       body: { action: 'tap', uid: 'FFFF9999', deviceId: 'esp32-2' }
     });
     assert.deepEqual(r.body, { status: 'UNKNOWN', uid: 'FFFF9999' });
-    const unknownLogs = await db.getLogs<UnknownUidLog>('unknown_logs');
+    const unknownLogs = await dataStore.unknownUidLogs.list();
     assert.equal(unknownLogs[0]?.deviceId, 'ESP32-2');
 
     const t = await sessionFor('super_admin');
@@ -184,7 +180,7 @@ describe('Kontrak Hardware ESP32 (FROZEN)', () => {
     assert.ok(lines.includes('WB3=BAK-3\tbpass3'));
     assert.ok(lines.includes('U=AAAA0001\tSatu Tab'));
 
-    const d = await db.getItem<DeviceInfo>('devices', 'ESP32-1');
+    const d = await dataStore.devices.getByDeviceId('ESP32-1');
     assert.equal(d?.ip, '192.168.1.5');
     assert.equal(d?.bufferCount, 3);
   });
@@ -204,7 +200,7 @@ describe('Kontrak Hardware ESP32 (FROZEN)', () => {
     });
     assert.equal(ok.statusCode, 200);
     assert.equal(ok.body.ok, true);
-    const info = await db.getItem<DeviceInfo>('devices', 'ESP32-1');
+    const info = await dataStore.devices.getByDeviceId('ESP32-1');
     assert.equal(info?.lastUid, 'AA01');
   });
 

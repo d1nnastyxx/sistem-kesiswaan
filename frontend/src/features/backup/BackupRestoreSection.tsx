@@ -92,7 +92,7 @@ export function BackupRestoreSection() {
   };
 
   return (
-    <Card>
+    <Card className="min-w-0">
       <CardHeader>
         <div className="flex items-center gap-2">
           <DatabaseBackup className="h-5 w-5 text-sky-600 dark:text-sky-400" />
@@ -169,6 +169,7 @@ export function BackupRestoreSection() {
             <Button
               type="button"
               variant="destructive"
+              className="w-full sm:w-auto"
               onClick={() => fileInputRef.current?.click()}
             >
               <Upload className="h-4 w-4" />

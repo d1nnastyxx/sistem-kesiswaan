@@ -4,6 +4,7 @@ export interface OfflineQueueItem {
   url: string;
   body: Record<string, unknown>;
   queuedAt: number;
+  userId?: string;
 }
 
 export interface OfflineQueueState {
@@ -21,6 +22,17 @@ const listeners = new Set<Listener>();
 let syncing = false;
 let lastSyncMessage = '';
 let clearMsgTimer: number | null = null;
+
+function readCurrentUserId(): string {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.USER);
+    if (!raw) return '';
+    const parsed = JSON.parse(raw) as { id?: unknown };
+    return typeof parsed?.id === 'string' ? parsed.id : '';
+  } catch {
+    return '';
+  }
+}
 
 export function readOfflineQueue(): OfflineQueueItem[] {
   try {
@@ -42,9 +54,19 @@ function writeOfflineQueue(items: OfflineQueueItem[]): void {
   emit();
 }
 
-export function enqueueOfflineRequest(url: string, body: Record<string, unknown>): void {
+export function clearOfflineQueue(): void {
+  lastSyncMessage = '';
+  writeOfflineQueue([]);
+}
+
+export function enqueueOfflineRequest(
+  url: string,
+  body: Record<string, unknown>,
+  userId?: string
+): void {
   const queue = readOfflineQueue();
-  queue.push({ url, body, queuedAt: Date.now() });
+  const ownerId = userId ?? readCurrentUserId();
+  queue.push({ url, body, queuedAt: Date.now(), userId: ownerId || undefined });
   writeOfflineQueue(queue);
 }
 
@@ -72,9 +94,13 @@ export function subscribeOfflineQueue(listener: Listener): () => void {
 
 export async function syncOfflineQueue(getToken: () => string): Promise<number> {
   if (syncing || (typeof navigator !== 'undefined' && !navigator.onLine)) return 0;
+  const token = getToken();
+  if (!token) return 0;
+
   const queue = readOfflineQueue();
   if (queue.length === 0) return 0;
 
+  const currentUserId = readCurrentUserId();
   syncing = true;
   lastSyncMessage = '';
   emit();
@@ -85,14 +111,19 @@ export async function syncOfflineQueue(getToken: () => string): Promise<number> 
   for (let i = 0; i < queue.length; i++) {
     const item = queue[i];
     if (!item) continue;
-    try {
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      const token = getToken();
-      if (token) headers['x-auth-token'] = token;
 
+    // Cegah cross-account replay di perangkat bersama: buang antrean milik akun lain.
+    if (item.userId && currentUserId && item.userId !== currentUserId) {
+      continue;
+    }
+
+    try {
       const res = await fetch(item.url, {
         method: 'POST',
-        headers,
+        headers: {
+          'Content-Type': 'application/json',
+          'x-auth-token': token
+        },
         body: JSON.stringify(item.body)
       });
 

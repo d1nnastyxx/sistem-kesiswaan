@@ -1,4 +1,4 @@
-import { call, resetDb, sessionFor, addMember, addStaff, db, ADMIN_PASS, DEVICE_KEY, isStdError } from './_helpers.js';
+import { call, resetDb, sessionFor, addMember, addStaff, dataStore, ADMIN_PASS, DEVICE_KEY, isStdError } from './_helpers.js';
 import { test, beforeEach, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import backup, { validateSnapshot } from '../api/backup.js';
@@ -6,12 +6,11 @@ import health from '../api/health.js';
 import attendance from '../api/attendance.js';
 import device from '../api/device.js';
 import { getWibNow } from '../api/_core.js';
+import { wibFullToMs } from '../api/_db.js';
 import type {
-  AuditLog,
   BackupCounts,
   BackupSnapshot,
   HealthResponse,
-  Member,
   StoredConfig
 } from '../types/index.js';
 
@@ -21,8 +20,17 @@ async function seed(): Promise<void> {
   await addMember('0011111111', { uid: 'AA01', points: 30 });
   await addMember('0022222222', { uid: 'BB02' });
   await addStaff('waka', 'super_admin', 'waka-pass');
-  await db.setItem('invites', 'X1-ABCD', { code: 'X1-ABCD', kelas: 'X-1', quota: 10, used: 0, active: true });
-  await db.set('config', { lateLimit: '06:45', checkoutStart: '15:00' });
+  await dataStore.invites.create({
+    code: 'X1-ABCD',
+    kelas: 'X-1',
+    quota: 10,
+    used: 0,
+    active: true,
+    createdAtMs: Date.now(),
+    expiresAt: Date.now() + 86_400_000,
+    createdBy: 'Admin'
+  });
+  await dataStore.appConfig.set('config', { lateLimit: '06:45', checkoutStart: '15:00' });
   await call(attendance, {
     method: 'POST',
     headers: { 'x-device-key': DEVICE_KEY },
@@ -66,7 +74,7 @@ describe('Backup & Restore', () => {
     assert.ok((s.data.attendance_user['0011111111']?.length ?? 0) >= 1);
     assert.equal((s.data as unknown as Record<string, unknown>).sess, undefined, 'sesi tidak ikut dibackup');
     assert.equal(validateSnapshot(s).length, 0);
-    const audits = await db.getLogs<AuditLog>('audit_staff');
+    const audits = await dataStore.auditLogs.list();
     assert.equal(audits[0]?.action, 'DOWNLOAD_BACKUP');
 
     const scoped = await call<BackupSnapshot>(backup, {
@@ -83,11 +91,21 @@ describe('Backup & Restore', () => {
     const snap = (await call<BackupSnapshot>(backup, { token: root, headers: { 'x-confirm-password': ADMIN_PASS } })).body;
 
     // Kerusakan setelah backup
-    await db.del('members');
-    await db.del('rfid_map');
-    await db.del('att:2026-11-27');
+    await dataStore.members.deleteAll();
+    await dataStore.attendance.deleteByDate('2026-11-27');
     await addMember('0099999999', { name: 'Penyusup' });
-    await db.setItems('att:2026-12-01', { '0099999999': { status: 'HADIR' } });
+    await dataStore.attendance.upsertTap({
+      date: '2026-12-01',
+      nisn: '0099999999',
+      name: 'Penyusup',
+      kelas: 'XII-A',
+      status: 'HADIR',
+      checkIn: '06:40:00',
+      checkOut: '',
+      lateMinutes: 0,
+      method: 'RFID',
+      notes: ''
+    });
 
     assert.ok(
       isStdError(
@@ -105,14 +123,14 @@ describe('Backup & Restore', () => {
     assert.equal(r.body.mode, 'replace');
     assert.equal(r.body.restored.members, 2);
 
-    assert.equal((await db.getItem<Member>('members', '0011111111'))?.points, snap.data.members['0011111111']?.points);
-    assert.equal(await db.getItem('members', '0099999999'), null);
-    assert.deepEqual(await db.getItem('rfid_map', 'AA01'), { nisn: '0011111111' });
-    assert.ok(await db.getItem('att:2026-11-27', '0011111111'));
-    assert.deepEqual(await db.getAll('att:2026-12-01'), {});
-    const audits = await db.getLogs<AuditLog>('audit_staff');
+    assert.equal((await dataStore.members.getByNisn('0011111111'))?.points, snap.data.members['0011111111']?.points);
+    assert.equal(await dataStore.members.getByNisn('0099999999'), null);
+    assert.equal((await dataStore.members.getByUid('AA01'))?.nisn, '0011111111');
+    assert.ok(await dataStore.attendance.getByDateAndNisn('2026-11-27', '0011111111'));
+    assert.deepEqual(await dataStore.attendance.listDaily('2026-12-01'), []);
+    const audits = await dataStore.auditLogs.list();
     assert.equal(audits[0]?.action, 'RESTORE_BACKUP');
-    assert.equal((await db.get<StoredConfig>('config'))?.lateLimit, '06:45');
+    assert.equal((await dataStore.appConfig.get<StoredConfig>('config'))?.lateLimit, '06:45');
   });
 
   test('POST restore mode merge tidak menghapus data lain', async () => {
@@ -126,13 +144,13 @@ describe('Backup & Restore', () => {
       body: { snapshot: snap, mode: 'merge', confirmPassword: ADMIN_PASS }
     });
     assert.equal(r.statusCode, 200);
-    assert.ok(await db.getItem('members', '0099999999'));
+    assert.ok(await dataStore.members.getByNisn('0099999999'));
   });
 
   test('restore menolak struktur tidak valid TANPA menulis apa pun', async () => {
     await seed();
     const root = await sessionFor('root_admin');
-    const before = await db.getAll('members');
+    const before = await dataStore.members.list();
     const invalid: unknown[] = [
       null,
       { schema: 'lain', version: 1, data: {} },
@@ -153,44 +171,48 @@ describe('Backup & Restore', () => {
       assert.ok(isStdError(r, 400, 'INVALID_BACKUP'), JSON.stringify(snapshot));
       assert.ok(Array.isArray(r.body.details) && r.body.details.length > 0);
     }
-    assert.deepEqual(await db.getAll('members'), before);
+    assert.deepEqual(await dataStore.members.list(), before);
   });
 
   test('dryRun hanya memvalidasi', async () => {
     await seed();
     const root = await sessionFor('root_admin');
     const snap = (await call<BackupSnapshot>(backup, { token: root, headers: { 'x-confirm-password': ADMIN_PASS } })).body;
-    await db.del('members');
+    await dataStore.members.deleteAll();
     const r = await call<{ ok: true; dryRun: boolean }>(backup, {
       method: 'POST',
       token: root,
       body: { snapshot: snap, dryRun: true, confirmPassword: ADMIN_PASS }
     });
     assert.equal(r.body.dryRun, true);
-    assert.deepEqual(await db.getAll('members'), {});
+    assert.deepEqual(await dataStore.members.list(), []);
   });
 });
 
 describe('Health check', () => {
   test('GET /api/health mengembalikan field kontrak tanpa kredensial', async () => {
     await call(device, { headers: { 'x-device-key': DEVICE_KEY }, query: { action: 'sync', deviceId: 'ESP32-A' } });
-    await db.setItem('devices', 'ESP32-OLD', { deviceId: 'ESP32-OLD', lastSeen: '2020-01-01 00:00:00' });
+    await dataStore.devices.upsertHeartbeat({
+      deviceId: 'ESP32-OLD',
+      lastSeen: wibFullToMs('2020-01-01 00:00:00')
+    });
     const r = await call<HealthResponse>(health);
     assert.equal(r.statusCode, 200);
     assert.equal(r.body.ok, true);
     assert.equal(r.body.status, 'ok');
+    assert.equal(r.body.version, '4.0.0');
     assert.equal(typeof r.body.dbLatencyMs, 'number');
     assert.equal(r.body.activeDevices, 1);
     assert.ok(!Number.isNaN(Date.parse(r.body.timestamp)));
     const raw = JSON.stringify(r.body);
-    assert.doesNotMatch(raw, new RegExp(`${ADMIN_PASS}|${DEVICE_KEY}|upstash|token`, 'i'));
+    assert.doesNotMatch(raw, new RegExp(`${ADMIN_PASS}|${DEVICE_KEY}|postgres|supabase|token`, 'i'));
     assert.equal(getWibNow().date.length, 10);
   });
 
   test('health 503 saat database tidak bisa dihubungi', async () => {
-    const orig = db.ping;
-    db.ping = async () => {
-      throw new Error('ECONNREFUSED https://secret.upstash.io');
+    const orig = dataStore.ping;
+    dataStore.ping = async () => {
+      throw new Error('ECONNREFUSED postgresql://secret:pass@db.supabase.co:6543/postgres');
     };
     try {
       const r = await call<HealthResponse>(health);
@@ -198,9 +220,9 @@ describe('Health check', () => {
       assert.equal(r.body.ok, false);
       assert.equal(r.body.status, 'down');
       assert.equal(r.body.code, 'DB_UNAVAILABLE');
-      assert.doesNotMatch(JSON.stringify(r.body), /upstash/);
+      assert.doesNotMatch(JSON.stringify(r.body), /supabase|postgres|secret/);
     } finally {
-      db.ping = orig;
+      dataStore.ping = orig;
     }
   });
 

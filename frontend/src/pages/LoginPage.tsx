@@ -208,7 +208,7 @@ export function LoginPage() {
         </Card>
 
         <p className="text-center text-xs text-muted-foreground">
-          Kesiswaan SMADA v2.4 • Dilindungi autentikasi berbasis peran
+          Kesiswaan SMADA v4.0 • Dilindungi autentikasi berbasis peran
         </p>
       </div>
     </div>
